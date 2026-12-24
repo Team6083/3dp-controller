@@ -56,14 +56,15 @@ func (s *fetchState) done(taskId string) {
 
 // Config holds the Bambu-specific connection parameters.
 type Config struct {
-	Mode       string // "lan" | "cloud"
+	Mode   string // "lan" | "cloud"
+	Serial string
+
+	// LAN mode.
 	Host       string
-	Serial     string
 	AccessCode string
-	Region     string
-	Username   string
-	Password   string
-	Token      string
+
+	// Cloud mode. Printers on the same Bambu account share one Account.
+	Account *Account
 }
 
 type Monitor struct {
@@ -76,11 +77,9 @@ type Monitor struct {
 
 	transport transport
 
-	// cloudApiBase and cloudToken are set only in cloud mode; they gate and
-	// authenticate cloud-only REST calls like task detail lookup. Empty in
-	// LAN mode, which has no cloud account/token to call them with.
-	cloudApiBase string
-	cloudToken   string
+	// account is set only in cloud mode; it authenticates MQTT and gates
+	// cloud-only REST calls like task detail lookup.
+	account *Account
 
 	mu             sync.RWMutex
 	cached         CachedPrint
@@ -161,20 +160,11 @@ func NewMonitor(name string, bambuCfg Config, monConfig printer.MonitorConfig, l
 		m.transport = newLANTransport(bambuCfg.Host, bambuCfg.Serial, bambuCfg.AccessCode, logger)
 	case "cloud":
 		m.printerUrl = "bambu-cloud://" + bambuCfg.Serial
-		m.cloudApiBase, _ = getCloudUrls(bambuCfg.Region)
-
-		var tr *mqttTransport
-		var err error
-		if bambuCfg.Token != "" {
-			m.cloudToken = bambuCfg.Token
-			tr, err = newCloudTransportWithToken(bambuCfg.Region, bambuCfg.Serial, bambuCfg.Username, bambuCfg.Token, logger)
-		} else {
-			tr, m.cloudToken, err = newCloudTransport(bambuCfg.Region, bambuCfg.Serial, bambuCfg.Username, bambuCfg.Password, logger)
+		if bambuCfg.Account == nil {
+			return nil, fmt.Errorf("bambu cloud mode needs an account")
 		}
-		if err != nil {
-			return nil, err
-		}
-		m.transport = tr
+		m.account = bambuCfg.Account
+		m.transport = newCloudTransport(bambuCfg.Account, bambuCfg.Serial, logger)
 	default:
 		return nil, fmt.Errorf("unknown bambu mode %q", bambuCfg.Mode)
 	}
@@ -207,12 +197,16 @@ func (m *Monitor) LastUpdateTime() time.Time {
 	return m.lastUpdateTime
 }
 
-// Message returns why the last pause/resume/stop command failed, or "". Bambu
+// Message returns why the last pause/resume/stop command failed or why the
+// cloud account can't log in, or "". Bambu
 // itself has no display-message equivalent to Klipper's webhooks/print_stats
 // messages.
 func (m *Monitor) Message() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if m.state == printer.Disconnected && m.account != nil {
+		return m.account.Problem()
+	}
 	return m.commands.failure
 }
 
@@ -282,7 +276,7 @@ func (m *Monitor) Start(ctx context.Context) {
 	m.cancelFunc = cancel
 
 	m.transport.SetHandlers(m.onReport, m.onConnect, m.onDisconnect)
-	if err := m.transport.Connect(); err != nil {
+	if err := m.transport.Connect(ctx); err != nil {
 		m.logger.Errorf("bambu connect error: %s", err)
 	}
 
@@ -663,11 +657,11 @@ func (m *Monitor) updateLocalJobId(cached CachedPrint, inPrint bool) {
 
 // maybeFetchTaskDetail fetches richer task metadata from the Bambu cloud API
 // when taskId has changed since the last attempt. Cloud-only: no-op for LAN
-// mode (cloudApiBase is empty there). Fetches once per task id and caches the
+// mode (account is nil there). Fetches once per task id and caches the
 // result (or the failure, to avoid hammering the API) until the task id
 // changes again.
 func (m *Monitor) maybeFetchTaskDetail(taskId string) {
-	if m.cloudApiBase == "" || taskId == "" || taskId == "0" {
+	if m.account == nil || taskId == "" || taskId == "0" {
 		return
 	}
 
@@ -676,11 +670,11 @@ func (m *Monitor) maybeFetchTaskDetail(taskId string) {
 		m.mu.Unlock()
 		return
 	}
-	token := m.cloudToken
 	m.mu.Unlock()
 
 	go func() {
-		detail, err := fetchTaskDetail(m.ctx, m.cloudApiBase, token, taskId)
+		creds, _ := m.account.Current()
+		detail, err := fetchTaskDetail(m.ctx, m.account.apiBase, creds.Token, taskId)
 
 		m.mu.Lock()
 		m.taskDetailFetch.done(taskId)
@@ -700,7 +694,7 @@ func (m *Monitor) maybeFetchTaskDetail(taskId string) {
 // taskListEntry nil) since this endpoint's schema is unverified against real
 // traffic — callers must fall back to taskDetail when there's no match.
 func (m *Monitor) maybeFetchTaskList(taskId string) {
-	if m.cloudApiBase == "" || taskId == "" || taskId == "0" {
+	if m.account == nil || taskId == "" || taskId == "0" {
 		return
 	}
 
@@ -709,12 +703,12 @@ func (m *Monitor) maybeFetchTaskList(taskId string) {
 		m.mu.Unlock()
 		return
 	}
-	token := m.cloudToken
 	serial := m.serial
 	m.mu.Unlock()
 
 	go func() {
-		list, err := fetchTaskList(m.ctx, m.cloudApiBase, token)
+		creds, _ := m.account.Current()
+		list, err := fetchTaskList(m.ctx, m.account.apiBase, creds.Token)
 
 		m.mu.Lock()
 		m.taskListFetch.done(taskId)

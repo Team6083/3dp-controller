@@ -8,81 +8,104 @@ package bambu
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 )
 
-// cloudLogin performs a password login and returns the access token.
-func cloudLogin(apiBase, account, password string) (string, error) {
-	reqBody, _ := json.Marshal(map[string]string{
-		"account":  account,
-		"password": password,
-	})
+// loginResult is the outcome of a login request: a token, or the LoginType
+// Bambu wants next ("verifyCode" for an emailed code, "tfa" for an
+// authenticator app).
+type loginResult struct {
+	AccessToken string `json:"accessToken"`
+	LoginType   string `json:"loginType"`
+}
 
-	req, err := http.NewRequest("POST", apiBase+"/v1/user-service/user/login", bytes.NewReader(reqBody))
+// cloudLogin logs in with either {"account", "password"} or {"account", "code"}.
+func cloudLogin(ctx context.Context, apiBase string, fields map[string]string) (loginResult, error) {
+	var out loginResult
+	err := cloudRequest(ctx, http.MethodPost, apiBase+"/v1/user-service/user/login", "", fields, &out)
+	return out, err
+}
+
+// cloudSendCode asks Bambu to email a login code.
+func cloudSendCode(ctx context.Context, apiBase, email string) error {
+	return cloudRequest(ctx, http.MethodPost, apiBase+"/v1/user-service/user/sendemail/code", "",
+		map[string]string{"email": email, "type": "codeLogin"}, nil)
+}
+
+// cloudUsername returns the MQTT username ("u_<uid>") the token belongs to.
+// It doubles as a check that the token is still valid.
+func cloudUsername(ctx context.Context, apiBase, token string) (string, error) {
+	var out struct {
+		Uid int64 `json:"uid"`
+	}
+	err := cloudRequest(ctx, http.MethodGet, apiBase+"/v1/design-user-service/my/preference", token, nil, &out)
 	if err != nil {
 		return "", err
 	}
+	if out.Uid == 0 {
+		return "", fmt.Errorf("bambu cloud did not return a user id")
+	}
+	return fmt.Sprintf("u_%d", out.Uid), nil
+}
+
+// cloudError is a non-200 response from the Bambu cloud.
+type cloudError struct {
+	Status  int
+	Code    int    `json:"code"`
+	Message string `json:"error"`
+}
+
+func (e *cloudError) Error() string {
+	return fmt.Sprintf("bambu cloud: HTTP %d (code %d) %s", e.Status, e.Code, e.Message)
+}
+
+func cloudRequest(ctx context.Context, method, url, token string, in, out any) error {
+	var reqBody io.Reader
+	if in != nil {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		reqBody = bytes.NewReader(b)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, url, reqBody)
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("cloud login failed: status %d: %s", resp.StatusCode, string(body))
-	}
-
-	var out struct {
-		AccessToken string `json:"accessToken"`
-		LoginType   string `json:"loginType"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return "", err
-	}
-
-	if out.AccessToken == "" {
-		// loginType is typically "verifyCode" when 2FA is required.
-		return "", fmt.Errorf("cloud login did not return an access token (loginType=%q); "+
-			"accounts requiring a verification code are not supported in v1", out.LoginType)
-	}
-
-	return out.AccessToken, nil
-}
-
-// jwtUsername extracts the "username" claim (e.g. "u_1234567") from a JWT
-// access token, which is the MQTT username for cloud mode.
-func jwtUsername(token string) (string, error) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return "", fmt.Errorf("not a valid JWT")
-	}
-
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", err
+		return err
 	}
-
-	var claims struct {
-		Username string `json:"username"`
+	if resp.StatusCode != http.StatusOK {
+		e := &cloudError{}
+		_ = json.Unmarshal(body, e) // best effort: may be an HTML error page
+		e.Status = resp.StatusCode
+		return e
 	}
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return "", err
+	if out == nil {
+		return nil
 	}
-	if claims.Username == "" {
-		return "", fmt.Errorf("no username claim in token")
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("bambu cloud: unexpected response: %w", err)
 	}
-
-	return claims.Username, nil
+	return nil
 }
 
 // TaskDetailTimeLayout is the format used by the create_time/update_time

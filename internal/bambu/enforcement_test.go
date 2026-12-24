@@ -1,6 +1,7 @@
 package bambu
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +20,7 @@ type fakeTransport struct {
 }
 
 func (f *fakeTransport) SetHandlers(func(*ReportEnvelope, []byte), func(), func(error)) {}
-func (f *fakeTransport) Connect() error                                                 { return nil }
+func (f *fakeTransport) Connect(context.Context) error                                  { return nil }
 func (f *fakeTransport) Close()                                                         {}
 func (f *fakeTransport) Publish(p any) error {
 	if c, ok := p.(commandPayload); ok {

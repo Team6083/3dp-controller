@@ -1,12 +1,16 @@
 package bambu
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/eclipse/paho.mqtt.golang/packets"
 	"go.uber.org/zap"
 )
 
@@ -19,7 +23,7 @@ type transport interface {
 	// raw payload bytes (used to merge the full wire-level report verbatim).
 	SetHandlers(onReport func(env *ReportEnvelope, raw []byte), onConnect func(), onDisconnect func(error))
 	// Connect starts the connection (non-blocking; reconnects automatically).
-	Connect() error
+	Connect(ctx context.Context) error
 	// Publish sends a payload to the request topic.
 	Publish(payload any) error
 	Close()
@@ -31,6 +35,7 @@ type mqttTransport struct {
 	clientID  string
 	username  string
 	password  string
+	account   *Account // cloud mode; replaces username and password
 	tlsConfig *tls.Config
 	serial    string
 	logger    *zap.SugaredLogger
@@ -51,7 +56,12 @@ func (t *mqttTransport) SetHandlers(onReport func(env *ReportEnvelope, raw []byt
 	t.onDisconnect = onDisconnect
 }
 
-func (t *mqttTransport) Connect() error {
+func (t *mqttTransport) Connect(ctx context.Context) error {
+	// The token of the latest connection attempt, so that a refusal is held
+	// against that one and not against a newer token.
+	var usedToken atomic.Value
+	usedToken.Store("")
+
 	opts := mqtt.NewClientOptions().
 		AddBroker(t.broker).
 		SetClientID(t.clientID).
@@ -59,6 +69,7 @@ func (t *mqttTransport) Connect() error {
 		SetPassword(t.password).
 		SetTLSConfig(t.tlsConfig).
 		SetAutoReconnect(true).
+		SetMaxReconnectInterval(time.Minute).
 		SetConnectRetry(true).
 		SetConnectTimeout(10 * time.Second).
 		SetKeepAlive(30 * time.Second).
@@ -86,13 +97,41 @@ func (t *mqttTransport) Connect() error {
 			if t.onDisconnect != nil {
 				t.onDisconnect(err)
 			}
+		}).
+		// With ConnectRetry paho retries failed attempts silently, which would
+		// hide e.g. an expired cloud token ("not Authorized").
+		SetConnectionNotificationHandler(func(_ mqtt.Client, n mqtt.ConnectionNotification) {
+			if failed, ok := n.(mqtt.ConnectionNotificationFailed); ok {
+				t.logger.Errorf("mqtt connect failed: %s", failed.Reason)
+				if t.account != nil && (errors.Is(failed.Reason, packets.ErrorRefusedNotAuthorised) ||
+					errors.Is(failed.Reason, packets.ErrorRefusedBadUsernameOrPassword)) {
+					t.account.Suspect(usedToken.Load().(string))
+				}
+			}
 		})
+
+	if t.account != nil {
+		opts.SetCredentialsProvider(func() (string, string) {
+			c, _ := t.account.Current()
+			usedToken.Store(c.Token)
+			return c.Username, c.Token
+		})
+	}
 
 	t.client = mqtt.NewClient(opts)
 
 	// With ConnectRetry the token completes only on first success, so we do not
 	// block here — the monitor reflects "disconnected" until OnConnect fires.
-	t.client.Connect()
+	if t.account == nil {
+		t.client.Connect()
+		return nil
+	}
+
+	go func() {
+		if t.account.Wait(ctx) == nil {
+			t.client.Connect()
+		}
+	}()
 	return nil
 }
 
@@ -143,41 +182,17 @@ func getCloudUrls(region string) (string, string) {
 	return apiBase, broker
 }
 
-// newCloudTransport logs in to the Bambu cloud to obtain an access token and
-// the MQTT username, then builds a transport pointed at the regional cloud
-// broker. The resolved token is returned alongside so the caller can reuse it
-// for other Bambu cloud REST calls (e.g. task detail lookup).
-//
-// NOTE: the cloud login flow (and especially accounts protected by an email/SMS
-// verification code) needs verification against a real account; v1 supports the
-// password-login happy path only.
-func newCloudTransport(region, serial, username, password string, logger *zap.SugaredLogger) (*mqttTransport, string, error) {
-	apiBase, _ := getCloudUrls(region)
-
-	token, err := cloudLogin(apiBase, username, password)
-	if err != nil {
-		return nil, "", err
-	}
-
-	mqttUser, err := jwtUsername(token)
-	if err != nil {
-		return nil, "", fmt.Errorf("could not derive mqtt username from token: %w", err)
-	}
-
-	tr, err := newCloudTransportWithToken(region, serial, mqttUser, token, logger)
-	return tr, token, err
-}
-
-func newCloudTransportWithToken(region, serial, user, token string, logger *zap.SugaredLogger) (*mqttTransport, error) {
-	_, broker := getCloudUrls(region)
+// newCloudTransport builds a transport for the regional cloud broker, using
+// whatever credentials the account currently has.
+func newCloudTransport(account *Account, serial string, logger *zap.SugaredLogger) *mqttTransport {
+	_, broker := getCloudUrls(account.cfg.Region)
 
 	return &mqttTransport{
 		broker:    broker,
 		clientID:  "v400_monitor-" + serial,
-		username:  user,
-		password:  token,
+		account:   account,
 		tlsConfig: &tls.Config{}, // cloud broker uses a valid certificate
 		serial:    serial,
 		logger:    logger,
-	}, nil
+	}
 }

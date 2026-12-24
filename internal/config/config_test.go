@@ -34,8 +34,8 @@ func TestLoadExampleConfig(t *testing.T) {
 	if cloud.Mode != BambuModeCloud {
 		t.Errorf("a1-1 mode = %q, want cloud", cloud.Mode)
 	}
-	if cloud.Username == "" || (cloud.Password == "" && cloud.Token == "") {
-		t.Errorf("a1-1 missing cloud credentials")
+	if _, ok := cfg.BambuAccounts[cloud.Account]; !ok {
+		t.Errorf("a1-1 account %q missing", cloud.Account)
 	}
 }
 
@@ -51,7 +51,7 @@ func TestParseRawConfigValidation(t *testing.T) {
 		t.Error("expected error for bambu lan printer missing access_code")
 	}
 
-	// Bambu cloud printer without username/password must error.
+	// Bambu cloud printer without credentials must error.
 	_, err = ParseRawConfig(RawConfig{
 		NoPauseDuration: "5m",
 		Printers: []RawConfigPrinter{
@@ -59,18 +59,7 @@ func TestParseRawConfigValidation(t *testing.T) {
 		},
 	})
 	if err == nil {
-		t.Error("expected error for bambu cloud printer missing username/password")
-	}
-
-	// Bambu cloud printer with username and password must succeed.
-	_, err = ParseRawConfig(RawConfig{
-		NoPauseDuration: "5m",
-		Printers: []RawConfigPrinter{
-			{Key: "z", Name: "z", Type: "bambu", Mode: "cloud", Serial: "S", Username: "u", Password: "p"},
-		},
-	})
-	if err != nil {
-		t.Errorf("unexpected error for bambu cloud printer with username/password: %s", err)
+		t.Error("expected error for bambu cloud printer missing credentials")
 	}
 
 	// Bambu cloud printer with username and token must succeed.
@@ -93,5 +82,59 @@ func TestParseRawConfigValidation(t *testing.T) {
 	})
 	if err == nil {
 		t.Error("expected error for moonraker printer missing url")
+	}
+}
+
+func TestParseBambuAccounts(t *testing.T) {
+	t.Setenv("TEST_BAMBU_PASSWORD", "from-env")
+	t.Setenv("TEST_EMPTY", "")
+
+	parse := func(a RawConfigBambuAccount) (ConfigBambuAccount, error) {
+		cfg, err := ParseRawConfig(RawConfig{
+			NoPauseDuration: "5m",
+			BambuAccounts:   []RawConfigBambuAccount{a},
+			Printers: []RawConfigPrinter{
+				{Key: "p", Type: "bambu", Mode: "cloud", Serial: "S", Account: "main"},
+			},
+		})
+		if err != nil {
+			return ConfigBambuAccount{}, err
+		}
+		return cfg.BambuAccounts["main"], nil
+	}
+
+	// The minimal account: log in by hand with an emailed code.
+	a, err := parse(RawConfigBambuAccount{Key: "main", Email: "a@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.TokenFile != "bambu-token-main.json" || a.Verification.Type != VerificationManual {
+		t.Errorf("unexpected defaults: %+v", a)
+	}
+
+	oauth := &RawConfigOAuth2{TokenURL: "https://sso.example.com/token", ClientID: "c", ClientSecretEnv: "TEST_BAMBU_PASSWORD"}
+	a, err = parse(RawConfigBambuAccount{Key: "main", Email: "a@example.com", PasswordEnv: "TEST_BAMBU_PASSWORD",
+		Verification: RawConfigVerification{Type: "http", Url: "https://otp.example.com", Timeout: "1m", OAuth2: oauth}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Password != "from-env" || a.Verification.OAuth2.ClientSecret != "from-env" {
+		t.Error("secrets not read from the environment")
+	}
+
+	for name, bad := range map[string]RawConfigBambuAccount{
+		"no email":       {Key: "main"},
+		"two passwords":  {Key: "main", Email: "a", Password: "x", PasswordEnv: "TEST_BAMBU_PASSWORD"},
+		"empty env":      {Key: "main", Email: "a", PasswordEnv: "TEST_EMPTY"},
+		"unknown type":   {Key: "main", Email: "a", Verification: RawConfigVerification{Type: "sms"}},
+		"http, no url":   {Key: "main", Email: "a", Verification: RawConfigVerification{Type: "http"}},
+		"plain http url": {Key: "main", Email: "a", Verification: RawConfigVerification{Type: "http", Url: "http://otp.example.com", BearerToken: "t"}},
+		"two auths": {Key: "main", Email: "a", Verification: RawConfigVerification{Type: "http", Url: "https://otp.example.com",
+			BearerToken: "t", OAuth2: oauth}},
+		"other key": {Key: "other", Email: "a"},
+	} {
+		if _, err := parse(bad); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
 	}
 }

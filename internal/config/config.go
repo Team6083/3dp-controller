@@ -47,10 +47,11 @@ type RawConfigPrinter struct {
 	Serial string `yaml:"serial"`
 	// LAN Access Code (LAN mode) — credential.
 	AccessCode string `yaml:"access_code"`
-	// Cloud mode credentials.
+	// Cloud mode: either the key of an entry in bambu_accounts, or a token
+	// obtained elsewhere.
+	Account  string `yaml:"account"`
 	Region   string `yaml:"region"`
 	Username string `yaml:"username"`
-	Password string `yaml:"password"`
 	Token    string `yaml:"token"`
 }
 
@@ -61,6 +62,7 @@ type RawConfig struct {
 	ShouldCancelProgress string                   `yaml:"should_cancel_progress"`
 	DisplayMessages      RawConfigDisplayMessages `yaml:"display_messages"`
 	Controller           RawConfigController      `yaml:"controller"`
+	BambuAccounts        []RawConfigBambuAccount  `yaml:"bambu_accounts"`
 	Printers             []RawConfigPrinter       `yaml:"printers"`
 }
 
@@ -148,9 +150,9 @@ type ConfigPrinter struct {
 	Host       string
 	Serial     string
 	AccessCode string
+	Account    string // key in Config.BambuAccounts
 	Region     string
 	Username   string
-	Password   string
 	Token      string
 }
 
@@ -166,6 +168,7 @@ type Config struct {
 	ShouldCancelProgress float32
 	DisplayMessages      ConfigDisplayMessages
 	Controller           ConfigController
+	BambuAccounts        map[string]ConfigBambuAccount
 	Printers             map[string]ConfigPrinter
 }
 
@@ -197,6 +200,12 @@ func ParseRawConfig(raw RawConfig) (*Config, error) {
 		Printers: make(map[string]ConfigPrinter),
 	}
 	cfg.Server = raw.Server
+
+	bambuAccounts, err := parseBambuAccounts(raw.BambuAccounts)
+	if err != nil {
+		return nil, err
+	}
+	cfg.BambuAccounts = bambuAccounts
 
 	willPauseMsg, err := template.New("will_pause").Parse(raw.DisplayMessages.WillPauseMessage)
 	if err != nil {
@@ -293,9 +302,9 @@ func ParseRawConfig(raw RawConfig) (*Config, error) {
 			p.Serial = rp.Serial
 			p.Host = rp.Host
 			p.AccessCode = rp.AccessCode
+			p.Account = rp.Account
 			p.Region = rp.Region
 			p.Username = rp.Username
-			p.Password = rp.Password
 			p.Token = rp.Token
 
 			if rp.Serial == "" {
@@ -311,8 +320,15 @@ func ParseRawConfig(raw RawConfig) (*Config, error) {
 					return nil, fmt.Errorf("printer %q: access_code is required for bambu lan mode", rp.Key)
 				}
 			case BambuModeCloud:
-				if rp.Username == "" || (rp.Password == "" && rp.Token == "") {
-					return nil, fmt.Errorf("printer %q: username and password/token are required for bambu cloud mode", rp.Key)
+				if rp.Account != "" {
+					if rp.Username != "" || rp.Token != "" || rp.Region != "" {
+						return nil, fmt.Errorf("printer %q: account can't be combined with region, username or token", rp.Key)
+					}
+					if _, ok := cfg.BambuAccounts[rp.Account]; !ok {
+						return nil, fmt.Errorf("printer %q: no bambu_accounts entry %q", rp.Key, rp.Account)
+					}
+				} else if rp.Username == "" || rp.Token == "" {
+					return nil, fmt.Errorf("printer %q: bambu cloud mode needs account, or username and token", rp.Key)
 				}
 			}
 		}
