@@ -1,0 +1,83 @@
+server:
+  bind: "0.0.0.0"
+  port: 8000
+
+no_pause_duration: 5m
+should_cancel_progress: 0.006
+
+display_messages:
+  will_pause_message: Printer will stop in {{.RemainDurationStr}} since this job is not registered
+  pause_message: Printer stop due to non registered job
+
+controller:
+  url: http://localhost:8081/controller/v1
+  hub_id: "hub1"
+  fail_mode: "allow_print"
+
+# Bambu cloud accounts, for printers with "mode: cloud". Tokens last about three
+# months; the controller saves them in token_file and logs in again when needed.
+# See README.md.
+bambu_accounts:
+  # Bambu emails a verification code on login. By default you enter it yourself:
+  # run "3dp-controller bambu-login personal" once, and again when the log says so.
+  - key: personal
+    email: "you@example.com"
+    # region: "cn"                         # China; anything else is global
+    # token_file: "bambu-token-personal.json"
+
+  # Fully automatic: the controller fetches the code from an HTTP service that
+  # reads the mailbox for you.
+  - key: shared
+    email: "team@example.com"
+    password: "your-bambu-password"        # optional; or password_env: NAME_OF_ENV_VAR
+    verification:
+      type: http
+      url: "https://otp.example.com/?domain=bambulab.com"
+      timeout: 3m
+      # How to authenticate to the service: oauth2 (client credentials),
+      # bearer_token / bearer_token_env, or nothing.
+      oauth2:
+        token_url: "https://sso.example.com/realms/main/protocol/openid-connect/token"
+        client_id: "3dp-controller"
+        client_secret: "your-client-secret" # or client_secret_env: NAME_OF_ENV_VAR
+
+printers:
+  # --- Moonraker / Klipper printer (default type) ---
+  - key: v400-1
+    name: "V400 #1"
+    type: moonraker          # optional; "moonraker" is the default
+    url: http://10.0.120.12
+    controller_fail_mode: "allow_print"
+
+  # --- Bambu Lab printer, local LAN mode ---
+  # Enable LAN mode on the printer and read the Access Code and Serial Number
+  # from the printer's settings screen.
+  - key: p1s-1
+    name: "P1S #1"
+    type: bambu
+    mode: lan                # "lan" (default) or "cloud"
+    host: 10.0.120.50        # printer IP (use a DHCP reservation)
+    serial: "01PXXXXXXXXXXXX"
+    access_code: "12345678"  # LAN Access Code (credential)
+    controller_fail_mode: "allow_print"
+
+  # --- Bambu Lab printer, cloud mode ---
+  - key: a1-1
+    name: "A1 #1"
+    type: bambu
+    mode: cloud
+    serial: "03AXXXXXXXXXXXX"
+    account: personal        # key in bambu_accounts; printers can share one
+    controller_fail_mode: "allow_print"
+
+  # --- Bambu Lab printer, cloud mode, with a token you obtained yourself ---
+  # It can't be renewed automatically and expires after about three months.
+  - key: a1-2
+    name: "A1 #2"
+    type: bambu
+    mode: cloud
+    serial: "03AXXXXXXXXXXXX"
+    region: "global"
+    username: "u_1234567"    # "u_" + user id, not your email
+    token: "xxxxxxxx"
+    controller_fail_mode: "allow_print"

@@ -35,3 +35,4 @@ go.work.sum
 /3dp-controller
 /docs
 /config.yaml
+/bambu-token-*.json

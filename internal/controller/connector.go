@@ -165,8 +165,15 @@ func (c *Connector) update() {
 			}
 		}
 
-		monitor.SetRegisteredJobId(regJobId)
-		monitor.SetAllowNoRegPrint(allowNoRegPrint)
+		// Grant the new permission before taking away the old one: a monitor that
+		// checks in between must not see an authorized print as unauthorized.
+		if allowNoRegPrint {
+			monitor.SetAllowNoRegPrint(true)
+			monitor.SetRegisteredJobId(regJobId)
+		} else {
+			monitor.SetRegisteredJobId(regJobId)
+			monitor.SetAllowNoRegPrint(false)
+		}
 
 		// TODO: implement close, and maintenance
 	}
