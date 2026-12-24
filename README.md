@@ -5,8 +5,8 @@
 ## 架構概覽
 
 ```
-Printer backend(s)（Moonraker/Klipper, ...）
-      │  poll (2s / 5s)，實作 internal/printer.Printer 介面
+Printer backend(s)（Moonraker/Klipper、Bambu Lab）
+      │  Moonraker：poll (2s / 5s)；Bambu：MQTT 推送。皆實作 internal/printer.Printer 介面
       ▼
       ├──────────────────────┐
       ▼                      ▼
@@ -29,6 +29,7 @@ frontend（React + Vite）
 | `internal/config` | 讀取並解析 `config.yaml` |
 | `internal/printer` | 印表機 backend 的共用介面（`Printer`、`Thumbnailer`、`RawReporter`）與中立 DTO（`Job`、`ErrorInfo` 等），供各 backend 實作、web/controller 依賴 |
 | `internal/moonraker` | Moonraker API client + 印表機狀態輪詢/狀態機，實作 `internal/printer.Printer` |
+| `internal/bambu` | Bambu Lab backend（cloud / LAN MQTT + cloud REST API），實作 `internal/printer.Printer` |
 | `internal/controller` | 選用的上層 controller/hub 回報邏輯 |
 | `internal/web` | Gin REST API + 前端靜態檔（SPA）服務 |
 | `internal/util` | 共用工具（如網路錯誤判斷） |
@@ -43,7 +44,7 @@ frontend（React + Vite）
 
 ## 快速開始
 
-1. 在專案根目錄建立 `config.yaml`（此檔案已加入 `.gitignore`，不會被提交）。欄位包含 `server`（目前未實際使用，port 於程式內為 hardcode `:8080`）、`no_pause_duration`、`should_pause_progress`/`should_cancel_progress`、`display_messages`、`controller`（選用的上層 hub）、`printers`（印表機清單，含各自的 `controller_fail_mode`）。
+1. 在專案根目錄建立 `config.yaml`（此檔案已加入 `.gitignore`，不會被提交）。欄位包含 `server`（目前未實際使用，port 於程式內為 hardcode `:8080`）、`no_pause_duration`、`should_pause_progress`/`should_cancel_progress`、`display_messages`、`controller`（選用的上層 hub）、`printers`（印表機清單，含各自的 `controller_fail_mode`）。完整範例（含 Bambu cloud/LAN）見 `config.example.yaml`。
 
 2. 產生後端 Swagger 文件（`internal/web/api.go` 的 handler 註解會被解析）：
 

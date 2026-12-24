@@ -15,6 +15,10 @@
 - `internal/moonraker` — 核心：
   - `moonraker_api.go`：Moonraker REST API 的無狀態 client（pause/resume/cancel、查詢印表機物件、job 列表等）。
   - `moonraker_monitor.go`：`Monitor`，每台印表機一個，2s 輪詢印表機物件並跑狀態機（`PrinterState`），5s 刷新 job/檔案 metadata。負責「未登記列印」的自動警告/暫停/取消策略。
+- `internal/bambu` — Bambu Lab backend（`type: bambu`，`mode: cloud`/`lan`），透過 MQTT 接收 delta 狀態並合併成快取，每 2s 跑一次與 moonraker 相同的管制策略。
+  - `command.go`：追蹤 pause/resume/stop 是否真的生效（印表機可能拒絕或不回應），失敗原因由 `Message()` 帶出。
+  - 沒有雲端 `task_id` 的列印（例如 SD 卡）使用本地產生的 `hash:` job ID，程式重啟後會改變，需要重新登記。
+  - 雲端 API 時間欄位的地雷見 `BAMBU_CLOUD_TIMESTAMP_ISSUE.md`。
 - `internal/controller` — 選用整合：每 2s 把各 `Monitor` 狀態整理成 `Report` POST 給上層 hub（`internal/controller/api`），並把回應中的控制指令套用回 `Monitor`（`SetRegisteredJobId`/`SetAllowNoRegPrint`）。
 - `internal/web` — Gin server：
   - `server.go`：建 Gin engine，掛 CORS/zap middleware，dev 模式開 `/swagger/*any`，`NoRoute` fallback 到 `frontend/dist`（SPA）。**port 目前 hardcode `:8080`**，`config.yaml` 的 `server.bind`/`server.port` 尚未被使用。

@@ -1,0 +1,61 @@
+server:
+  bind: "0.0.0.0"
+  port: 8000
+
+no_pause_duration: 5m
+should_cancel_progress: 0.006
+
+display_messages:
+  will_pause_message: Printer will stop in {{.RemainDurationStr}} since this job is not registered
+  pause_message: Printer stop due to non registered job
+
+controller:
+  url: http://localhost:8081/controller/v1
+  hub_id: "hub1"
+  fail_mode: "allow_print"
+
+printers:
+  # --- Moonraker / Klipper printer (default type) ---
+  - key: v400-1
+    name: "V400 #1"
+    type: moonraker          # optional; "moonraker" is the default
+    url: http://10.0.120.12
+    controller_fail_mode: "allow_print"
+
+  # --- Bambu Lab printer, local LAN mode ---
+  # Enable LAN mode on the printer and read the Access Code and Serial Number
+  # from the printer's settings screen.
+  - key: p1s-1
+    name: "P1S #1"
+    type: bambu
+    mode: lan                # "lan" (default) or "cloud"
+    host: 10.0.120.50        # printer IP (use a DHCP reservation)
+    serial: "01PXXXXXXXXXXXX"
+    access_code: "12345678"  # LAN Access Code (credential)
+    controller_fail_mode: "allow_print"
+
+  # --- Bambu Lab printer, cloud mode ---
+  # Logs in to the Bambu cloud with your account to obtain a token.
+  # NOTE: accounts protected by an email/SMS verification code are not yet
+  # supported. region is "cn" for China, anything else uses the global broker.
+  - key: a1-1
+    name: "A1 #1"
+    type: bambu
+    mode: cloud
+    serial: "03AXXXXXXXXXXXX"
+    region: "global"
+    username: "you@example.com"
+    password: "your-bambu-password"
+    controller_fail_mode: "allow_print"
+
+  # --- Bambu Lab printer, cloud mode ---
+  # Logs in to the Bambu cloud with username and token.
+  - key: a1-2
+    name: "A1 #2"
+    type: bambu
+    mode: cloud
+    serial: "03AXXXXXXXXXXXX"
+    region: "global"
+    username: "user_xxxxxxx"
+    token: "token_xxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    controller_fail_mode: "allow_print"

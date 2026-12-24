@@ -28,6 +28,32 @@ type RawConfigController struct {
 	FailMode string `yaml:"fail_mode"`
 }
 
+type RawConfigPrinter struct {
+	Key  string `yaml:"key"`
+	Name string `yaml:"name"`
+	// Backend type: "moonraker" (default) or "bambu".
+	Type string `yaml:"type"`
+	// Moonraker: base API URL, e.g. http://10.0.120.12
+	Url string `yaml:"url"`
+	// Should be allow_print or no_print, default allow_print
+	ControllerFailMode string `yaml:"controller_fail_mode"`
+
+	// Bambu-specific fields.
+	// Mode: "lan" (default) or "cloud".
+	Mode string `yaml:"mode"`
+	// Host/IP of the printer (LAN mode).
+	Host string `yaml:"host"`
+	// Printer serial number.
+	Serial string `yaml:"serial"`
+	// LAN Access Code (LAN mode) — credential.
+	AccessCode string `yaml:"access_code"`
+	// Cloud mode credentials.
+	Region   string `yaml:"region"`
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
+	Token    string `yaml:"token"`
+}
+
 type RawConfig struct {
 	Server               ConfigServer             `yaml:"server"`
 	NoPauseDuration      string                   `yaml:"no_pause_duration"`
@@ -35,13 +61,7 @@ type RawConfig struct {
 	ShouldCancelProgress string                   `yaml:"should_cancel_progress"`
 	DisplayMessages      RawConfigDisplayMessages `yaml:"display_messages"`
 	Controller           RawConfigController      `yaml:"controller"`
-	Printers             []struct {
-		Key  string `yaml:"key"`
-		Name string `yaml:"name"`
-		Url  string `yaml:"url"`
-		// Should be allow_print or no_print, default allow_print
-		ControllerFailMode string `yaml:"controller_fail_mode"`
-	} `yaml:"printers"`
+	Printers             []RawConfigPrinter       `yaml:"printers"`
 }
 
 type ControllerFailMode string
@@ -72,11 +92,66 @@ type ConfigController struct {
 	FailMode ControllerFailMode
 }
 
+type PrinterType string
+
+func (t PrinterType) String() string {
+	return string(t)
+}
+
+const (
+	PrinterTypeMoonraker PrinterType = "moonraker"
+	PrinterTypeBambu     PrinterType = "bambu"
+)
+
+func ParsePrinterType(s string) (PrinterType, error) {
+	switch s {
+	case PrinterTypeMoonraker.String(), "":
+		return PrinterTypeMoonraker, nil
+	case PrinterTypeBambu.String():
+		return PrinterTypeBambu, nil
+	default:
+		return "", fmt.Errorf("unknown printer type %q", s)
+	}
+}
+
+type BambuMode string
+
+func (m BambuMode) String() string {
+	return string(m)
+}
+
+const (
+	BambuModeLan   BambuMode = "lan"
+	BambuModeCloud BambuMode = "cloud"
+)
+
+func ParseBambuMode(s string) (BambuMode, error) {
+	switch s {
+	case BambuModeLan.String(), "":
+		return BambuModeLan, nil
+	case BambuModeCloud.String():
+		return BambuModeCloud, nil
+	default:
+		return "", fmt.Errorf("unknown bambu mode %q", s)
+	}
+}
+
 type ConfigPrinter struct {
 	Key                string
 	Name               string
+	Type               PrinterType
 	Url                string
 	ControllerFailMode ControllerFailMode
+
+	// Bambu-specific.
+	Mode       BambuMode
+	Host       string
+	Serial     string
+	AccessCode string
+	Region     string
+	Username   string
+	Password   string
+	Token      string
 }
 
 type ConfigDisplayMessages struct {
@@ -186,9 +261,15 @@ func ParseRawConfig(raw RawConfig) (*Config, error) {
 	}
 
 	for _, rp := range raw.Printers {
+		printerType, err := ParsePrinterType(rp.Type)
+		if err != nil {
+			return nil, fmt.Errorf("printer %q: %w", rp.Key, err)
+		}
+
 		p := ConfigPrinter{
 			Key:  rp.Key,
 			Name: rp.Name,
+			Type: printerType,
 			Url:  rp.Url,
 		}
 
@@ -197,6 +278,44 @@ func ParseRawConfig(raw RawConfig) (*Config, error) {
 			return nil, err
 		}
 		p.ControllerFailMode = failMode
+
+		switch printerType {
+		case PrinterTypeMoonraker:
+			if rp.Url == "" {
+				return nil, fmt.Errorf("printer %q: url is required for moonraker", rp.Key)
+			}
+		case PrinterTypeBambu:
+			mode, err := ParseBambuMode(rp.Mode)
+			if err != nil {
+				return nil, fmt.Errorf("printer %q: %w", rp.Key, err)
+			}
+			p.Mode = mode
+			p.Serial = rp.Serial
+			p.Host = rp.Host
+			p.AccessCode = rp.AccessCode
+			p.Region = rp.Region
+			p.Username = rp.Username
+			p.Password = rp.Password
+			p.Token = rp.Token
+
+			if rp.Serial == "" {
+				return nil, fmt.Errorf("printer %q: serial is required for bambu", rp.Key)
+			}
+
+			switch mode {
+			case BambuModeLan:
+				if rp.Host == "" {
+					return nil, fmt.Errorf("printer %q: host is required for bambu lan mode", rp.Key)
+				}
+				if rp.AccessCode == "" {
+					return nil, fmt.Errorf("printer %q: access_code is required for bambu lan mode", rp.Key)
+				}
+			case BambuModeCloud:
+				if rp.Username == "" || (rp.Password == "" && rp.Token == "") {
+					return nil, fmt.Errorf("printer %q: username and password/token are required for bambu cloud mode", rp.Key)
+				}
+			}
+		}
 
 		if _, ok := cfg.Printers[p.Key]; ok {
 			return nil, fmt.Errorf("duplicated printer '%s'", p.Key)

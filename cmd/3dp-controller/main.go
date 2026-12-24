@@ -1,6 +1,7 @@
 package main
 
 import (
+	"3dp-controller/internal/bambu"
 	"3dp-controller/internal/config"
 	"3dp-controller/internal/controller"
 	"3dp-controller/internal/moonraker"
@@ -18,6 +19,27 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
+
+// newMonitor builds the appropriate printer backend for a configured printer.
+func newMonitor(p config.ConfigPrinter, cfg printer.MonitorConfig, logger *zap.SugaredLogger) (printer.Printer, error) {
+	switch p.Type {
+	case config.PrinterTypeMoonraker:
+		return moonraker.NewMonitor(p.Name, p.Url, cfg, logger)
+	case config.PrinterTypeBambu:
+		return bambu.NewMonitor(p.Name, bambu.Config{
+			Mode:       p.Mode.String(),
+			Host:       p.Host,
+			Serial:     p.Serial,
+			AccessCode: p.AccessCode,
+			Region:     p.Region,
+			Username:   p.Username,
+			Password:   p.Password,
+			Token:      p.Token,
+		}, cfg, logger)
+	default:
+		return nil, fmt.Errorf("unknown printer type %q", p.Type)
+	}
+}
 
 func getTerminalInput(input chan string) {
 	_, err := unix.IoctlGetWinsize(int(os.Stdin.Fd()), unix.TIOCGWINSZ)
@@ -88,7 +110,7 @@ func main() {
 			PauseMessage:         cfg.DisplayMessages.PauseMessage,
 		}
 
-		m, err := moonraker.NewMonitor(p.Name, p.Url, monConfig, sugar.With("PrinterName", p.Name))
+		m, err := newMonitor(p, monConfig, sugar.With("PrinterName", p.Name))
 		if err != nil {
 			panic(err)
 		}
