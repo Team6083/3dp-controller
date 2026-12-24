@@ -15,8 +15,9 @@ import (
 )
 
 type fakeTransport struct {
-	sent []printCommand
-	err  error
+	sent     []printCommand
+	pushAlls int
+	err      error
 }
 
 func (f *fakeTransport) SetHandlers(func(*ReportEnvelope, []byte), func(), func(error)) {}
@@ -25,6 +26,9 @@ func (f *fakeTransport) Close()                                                 
 func (f *fakeTransport) Publish(p any) error {
 	if c, ok := p.(commandPayload); ok {
 		f.sent = append(f.sent, c.Print)
+	}
+	if _, ok := p.(pushAllPayload); ok {
+		f.pushAlls++
 	}
 	return f.err
 }
@@ -37,6 +41,7 @@ func (f *fakeTransport) commands() string {
 	return strings.Join(names, ",")
 }
 
+// newTestMonitor returns a monitor that treats its first report as a full one.
 func newTestMonitor() (*Monitor, *fakeTransport) {
 	tr := &fakeTransport{}
 	return &Monitor{
@@ -44,6 +49,12 @@ func newTestMonitor() (*Monitor, *fakeTransport) {
 		logger:    zap.NewNop().Sugar(),
 		transport: tr,
 		config:    printer.MonitorConfig{NoPauseDuration: 5 * time.Minute},
+
+		stalePercent:   -1,
+		connected:      true,
+		synced:         true,
+		resynced:       true,
+		lastReportTime: time.Now(),
 	}, tr
 }
 
@@ -93,7 +104,8 @@ func TestLocalPrintGetsStableJobId(t *testing.T) {
 	// A connection drop must not change the job's identity.
 	m.onDisconnect(nil)
 	m.evaluate()
-	report(t, m, `{"command":"push_status","mc_percent":41}`)
+	m.onConnect()
+	report(t, m, `{"command":"push_status","msg":0,"gcode_state":"RUNNING","task_id":"0","subtask_id":"0","subtask_name":"part.gcode.3mf","gcode_file":"part.3mf","mc_percent":41,"print_error":0}`)
 	if got := m.Job().JobId; got != first {
 		t.Errorf("JobId changed mid-print: %q -> %q", first, got)
 	}
@@ -119,7 +131,8 @@ func TestLocalPrintGetsStableJobId(t *testing.T) {
 
 	// Also when its start was missed.
 	report(t, m, `{"command":"push_status","gcode_state":"RUNNING","mc_percent":60}`)
-	report(t, m, `{"command":"push_status","mc_percent":5}`)
+	m.onConnect()
+	report(t, m, `{"command":"push_status","msg":0,"gcode_state":"RUNNING","task_id":"0","subtask_id":"0","subtask_name":"part.gcode.3mf","gcode_file":"part.3mf","mc_percent":5,"print_error":0}`)
 	if got := m.Job().JobId; got == second {
 		t.Error("reprint after missed start reused the previous JobId")
 	}
@@ -195,7 +208,7 @@ func TestFaultDoesNotBypassEnforcement(t *testing.T) {
 	wantCommands(t, tr, "")
 
 	// The clock must keep running, or NoPauseDuration would never be reached.
-	m.printStartTime = time.Now().Add(-6 * time.Minute)
+	m.printingFrom = time.Now().Add(-6 * time.Minute)
 	m.evaluate()
 	wantCommands(t, tr, "pause")
 }
@@ -261,4 +274,155 @@ func TestCancelFallsBackToPause(t *testing.T) {
 
 	reply(t, m, tr.sent[0], "failed", "no")
 	wantCommands(t, tr, "stop,pause")
+}
+
+func TestStaleStateIsNotActedOn(t *testing.T) {
+	const full = `{"command":"push_status","msg":0,"gcode_state":%q,"task_id":"1","mc_percent":60,"mc_remaining_time":60,"layer_num":3,"print_error":%d}`
+
+	// Idle, then the printer drops off while we stay connected to the broker.
+	m, tr := newTestMonitor()
+	report(t, m, `{"command":"push_status","gcode_state":"IDLE","task_id":"0"}`)
+	m.lastReportTime = time.Now().Add(-time.Hour)
+	report(t, m, `{"command":"push_status","msg":1,"mc_percent":60}`)
+	if m.State() != printer.Disconnected || tr.pushAlls != 1 {
+		t.Fatalf("state = %v, pushalls = %d; want disconnected and a new full report requested", m.State(), tr.pushAlls)
+	}
+	m.evaluate()
+	if tr.pushAlls != 1 {
+		t.Error("requested full reports back to back")
+	}
+	m.nextPushAllAt = time.Now()
+	m.evaluate()
+	if tr.pushAlls != 2 {
+		t.Error("a lost request was not retried")
+	}
+	report(t, m, fmt.Sprintf(full, "RUNNING", 0))
+	wantCommands(t, tr, "pause")
+
+	// Paused by us, then a fault is raised during a gap.
+	report(t, m, `{"command":"push_status","gcode_state":"PAUSE"}`)
+	m.lastReportTime = time.Now().Add(-time.Hour)
+	m.SetAllowNoRegPrint(true)
+	report(t, m, `{"command":"push_status","msg":1,"bed_temper":60}`)
+	report(t, m, fmt.Sprintf(full, "PAUSE", 134184966))
+	wantCommands(t, tr, "pause")
+	report(t, m, `{"command":"push_status","msg":1,"print_error":0}`)
+	wantCommands(t, tr, "pause,resume")
+}
+
+func TestOtherMessagesDoNotCountAsReports(t *testing.T) {
+	m, _ := newTestMonitor()
+	report(t, m, `{"command":"push_status","gcode_state":"IDLE"}`)
+	last := m.lastReportTime
+	report(t, m, `{"command":"pause","sequence_id":"0","result":"success"}`)
+	m.onReport(&ReportEnvelope{}, []byte(`{"info":{}}`))
+	if m.lastReportTime != last {
+		t.Error("lastReportTime moved without a status report")
+	}
+}
+
+func TestNewPrintDoesNotInheritProgress(t *testing.T) {
+	m, tr := newTestMonitor()
+	m.config.ShouldCancelProgress = 0.1
+	m.allowNoRegPrint = true
+	report(t, m, runningLong)
+	report(t, m, `{"command":"push_status","gcode_state":"FAILED"}`)
+	m.allowNoRegPrint = false
+
+	report(t, m, `{"command":"push_status","gcode_state":"PREPARE","task_id":"2"}`)
+	report(t, m, `{"command":"push_status","gcode_state":"RUNNING"}`)
+	if m.printed != 0 {
+		t.Errorf("printed = %v, want 0", m.printed)
+	}
+	wantCommands(t, tr, "") // still in its grace period
+
+	report(t, m, `{"command":"push_status","mc_percent":0}`)
+	report(t, m, `{"command":"push_status","mc_percent":11}`)
+	wantCommands(t, tr, "stop")
+}
+
+func TestLocalJobIdSurvivesLateProgressReset(t *testing.T) {
+	m, _ := newTestMonitor()
+	report(t, m, `{"command":"push_status","gcode_state":"FINISH","task_id":"0","subtask_name":"a","mc_percent":100}`)
+	report(t, m, `{"command":"push_status","gcode_state":"PREPARE"}`)
+	id := m.Job().JobId
+	m.SetRegisteredJobId(id)
+	report(t, m, `{"command":"push_status","gcode_state":"RUNNING"}`)
+	report(t, m, `{"command":"push_status","mc_percent":0}`)
+	report(t, m, `{"command":"push_status","mc_percent":1}`)
+	if m.Job().JobId != id || m.RegisteredJobId() != id {
+		t.Errorf("job = %q, registered = %q, want %q", m.Job().JobId, m.RegisteredJobId(), id)
+	}
+}
+
+func TestPauseLatchEndsWithTheJob(t *testing.T) {
+	m, tr := newTestMonitor()
+	report(t, m, runningLong)
+	report(t, m, `{"command":"push_status","gcode_state":"PAUSE"}`)
+	report(t, m, `{"command":"push_status","gcode_state":"FAILED"}`)
+	report(t, m, `{"command":"push_status","gcode_state":"PREPARE","task_id":"2","mc_percent":0}`)
+	report(t, m, `{"command":"push_status","gcode_state":"RUNNING","mc_percent":1}`)
+	wantCommands(t, tr, "pause") // the new print gets its own grace period
+
+	// Somebody else paused it, so it isn't ours to resume.
+	report(t, m, `{"command":"push_status","gcode_state":"PAUSE"}`)
+	m.SetAllowNoRegPrint(true)
+	m.evaluate()
+	wantCommands(t, tr, "pause")
+}
+
+func TestGracePeriodCountsOnlyPrinting(t *testing.T) {
+	m, tr := newTestMonitor()
+	tick := func(body string) {
+		t.Helper()
+		report(t, m, body)
+		if !m.printingFrom.IsZero() {
+			m.printingFrom = m.printingFrom.Add(-4 * time.Minute)
+		}
+	}
+	tick(`{"command":"push_status","gcode_state":"PREPARE","task_id":"1","mc_percent":0}`)
+	m.printStartTime = time.Now().Add(-time.Hour)
+	tick(`{"command":"push_status","gcode_state":"RUNNING","mc_percent":1}`)
+	tick(`{"command":"push_status","mc_percent":2}`) // 4 min
+	wantCommands(t, tr, "")
+	tick(`{"command":"push_status","mc_percent":3}`) // 8 min
+	wantCommands(t, tr, "pause")
+}
+
+func TestRegistrationEndsWithTheJob(t *testing.T) {
+	m, _ := newTestMonitor()
+	m.SetRegisteredJobId("task:1")
+	report(t, m, runningLong)
+	if m.RegisteredJobId() != "task:1" {
+		t.Fatal("registration lost while printing")
+	}
+	report(t, m, `{"command":"push_status","gcode_state":"FINISH"}`)
+	if got := m.RegisteredJobId(); got != "" {
+		t.Errorf("registration %q outlived the job", got)
+	}
+}
+
+func TestFetchStateRetries(t *testing.T) {
+	var s fetchState
+	now := time.Now()
+	for i := range fetchMaxAttempts {
+		if !s.begin("1", now) || s.begin("1", now) {
+			t.Fatalf("attempt %d: want exactly one fetch", i)
+		}
+		s.finish(false)
+		if s.begin("1", now) {
+			t.Fatal("retried without a delay")
+		}
+		now = now.Add(fetchRetryDelay)
+	}
+	if s.begin("1", now) {
+		t.Error("never gives up")
+	}
+	if !s.begin("1/ended", now) {
+		t.Error("a new key must start over")
+	}
+	s.finish(true)
+	if s.begin("1/ended", now.Add(time.Hour)) {
+		t.Error("fetched again after completing")
+	}
 }

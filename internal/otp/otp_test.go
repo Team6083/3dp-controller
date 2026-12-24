@@ -113,3 +113,33 @@ func TestPrompt(t *testing.T) {
 		t.Error("expected an error without input")
 	}
 }
+
+func TestHTTPDoesNotLeakCredentials(t *testing.T) {
+	var redirected atomic.Bool
+	other := serve(t, func(http.ResponseWriter, *http.Request) { redirected.Store(true) })
+	url := serve(t, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, other, http.StatusFound) })
+	for name, cfg := range map[string]HTTPConfig{
+		"bearer":         {URL: url, BearerToken: "t"},
+		"token endpoint": {URL: url, OAuth2: &OAuth2Config{TokenURL: url, ClientID: "c", ClientSecret: "s"}},
+	} {
+		if err := NewHTTP(cfg).Check(context.Background()); err == nil || redirected.Load() {
+			t.Errorf("%s: err = %v, redirect followed = %v", name, err, redirected.Load())
+		}
+	}
+
+	closed := httptest.NewServer(nil)
+	closed.Close()
+	err := NewHTTP(HTTPConfig{URL: closed.URL + "/?key=SECRET"}).Check(context.Background())
+	if err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Errorf("err = %v, want one without the URL", err)
+	}
+
+	broken := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, "SECRET")
+	})
+	err = NewHTTP(HTTPConfig{URL: broken, OAuth2: &OAuth2Config{TokenURL: broken, ClientID: "c", ClientSecret: "s"}}).Check(context.Background())
+	if err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Errorf("err = %v, want one without the response body", err)
+	}
+}

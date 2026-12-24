@@ -70,7 +70,7 @@ frontend（React + Vite）
 
 ## Bambu Lab cloud 帳號
 
-`mode: cloud` 的印表機用 `account` 指向 `bambu_accounts` 裡的帳號，同帳號的多台印表機共用一次登入。token 約三個月過期，會存在 `token_file`（權限 0600，請勿提交），失效時自動重新登入。Bambu 登入時會寄驗證碼到帳號信箱，`verification.type` 決定驗證碼從哪來：
+`mode: cloud` 的印表機用 `account` 指向 `bambu_accounts` 裡的帳號，同帳號的多台印表機共用一次登入。token 約三個月過期，會存在 `token_file`（權限 0600，請勿提交），失效時自動重新登入。Bambu 登入時會寄驗證碼到帳號信箱，所以每個帳號 24 小時內最多自動請求 5 次驗證碼（重啟後重新計算）。`verification.type` 決定驗證碼從哪來：
 
 - **`manual`（預設）**：自己輸入。第一次使用、以及 log 出現 `bambu cloud login needs you` 時執行：
 

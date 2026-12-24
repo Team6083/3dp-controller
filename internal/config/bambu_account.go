@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -71,6 +73,7 @@ type ConfigOAuth2 struct {
 
 func parseBambuAccounts(raw []RawConfigBambuAccount) (map[string]ConfigBambuAccount, error) {
 	accounts := make(map[string]ConfigBambuAccount, len(raw))
+	tokenFiles := make(map[string]string, len(raw))
 	for _, ra := range raw {
 		if ra.Key == "" {
 			return nil, errors.New("bambu_accounts: key is required")
@@ -82,6 +85,11 @@ func parseBambuAccounts(raw []RawConfigBambuAccount) (map[string]ConfigBambuAcco
 		if err != nil {
 			return nil, fmt.Errorf("bambu account %q: %w", ra.Key, err)
 		}
+		file := filepath.Clean(a.TokenFile)
+		if other, ok := tokenFiles[file]; ok {
+			return nil, fmt.Errorf("bambu accounts %q and %q use the same token_file", other, ra.Key)
+		}
+		tokenFiles[file] = ra.Key
 		accounts[ra.Key] = a
 	}
 	return accounts, nil
@@ -97,6 +105,9 @@ func parseBambuAccount(ra RawConfigBambuAccount) (ConfigBambuAccount, error) {
 	}
 
 	var err error
+	if a.Region, err = parseBambuRegion(ra.Region); err != nil {
+		return a, err
+	}
 	if a.Password, err = secret("password", ra.Password, ra.PasswordEnv); err != nil {
 		return a, err
 	}
@@ -104,10 +115,26 @@ func parseBambuAccount(ra RawConfigBambuAccount) (ConfigBambuAccount, error) {
 	return a, err
 }
 
+// parseBambuRegion returns "cn" or "global". A typo must not go unnoticed: the
+// password would be sent to the other region.
+func parseBambuRegion(s string) (string, error) {
+	switch strings.ToLower(s) {
+	case "", "global":
+		return "global", nil
+	case "cn", "china":
+		return "cn", nil
+	default:
+		return "", fmt.Errorf("unknown region %q, use global or cn", s)
+	}
+}
+
 func parseVerification(rv RawConfigVerification) (ConfigVerification, error) {
 	v := ConfigVerification{Type: VerificationType(rv.Type), Url: rv.Url}
 	switch v.Type {
 	case "", VerificationManual:
+		if rv.Url != "" || rv.BearerToken != "" || rv.BearerTokenEnv != "" || rv.OAuth2 != nil {
+			return v, errors.New("verification: these settings need type: http")
+		}
 		v.Type = VerificationManual
 		return v, nil
 	case VerificationHTTP:

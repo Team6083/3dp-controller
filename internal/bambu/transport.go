@@ -65,6 +65,9 @@ func (t *mqttTransport) Connect(ctx context.Context) error {
 	opts := mqtt.NewClientOptions().
 		AddBroker(t.broker).
 		SetClientID(t.clientID).
+		// By default paho retries a refusal as MQTT 3.1 and then only reports how
+		// that went, which can hide that the credentials were refused.
+		SetProtocolVersion(4).
 		SetUsername(t.username).
 		SetPassword(t.password).
 		SetTLSConfig(t.tlsConfig).
@@ -87,6 +90,8 @@ func (t *mqttTransport) Connect(ctx context.Context) error {
 			token.Wait()
 			if err := token.Error(); err != nil {
 				t.logger.Errorf("subscribe error: %s", err)
+			} else if s, ok := token.(*mqtt.SubscribeToken); ok && s.Result()[t.reportTopic()] == 0x80 {
+				t.logger.Errorf("the broker refused the subscription; check the serial")
 			}
 			if t.onConnect != nil {
 				t.onConnect()
@@ -136,7 +141,9 @@ func (t *mqttTransport) Connect(ctx context.Context) error {
 }
 
 func (t *mqttTransport) Publish(payload any) error {
-	if t.client == nil || !t.client.IsConnected() {
+	// Not IsConnected: that is also true while reconnecting, when paho silently
+	// drops QoS 0 messages.
+	if t.client == nil || !t.client.IsConnectionOpen() {
 		return fmt.Errorf("mqtt not connected")
 	}
 

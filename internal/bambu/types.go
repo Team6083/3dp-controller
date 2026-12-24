@@ -17,6 +17,7 @@ type ReportEnvelope struct {
 // "absent" (nil) from a real zero value so deltas merge correctly.
 type PrintReport struct {
 	Command         *string  `json:"command,omitempty"` // echo of command, e.g. "push_status", "pause"
+	Msg             *int     `json:"msg,omitempty"`     // 0 = full report, 1 = delta
 	SequenceID      *string  `json:"sequence_id,omitempty"`
 	Result          *string  `json:"result,omitempty"`      // only on command replies
 	Reason          *string  `json:"reason,omitempty"`      // only on command replies
@@ -35,6 +36,12 @@ type PrintReport struct {
 	BedTarget       *float64 `json:"bed_target_temper,omitempty"`
 	ChamberTemper   *float64 `json:"chamber_temper,omitempty"`
 	PrintError      *int     `json:"print_error,omitempty"` // 0 = none; nonzero = HMS/print error code
+}
+
+// isFull reports whether p has the whole state rather than only what changed.
+func (p *PrintReport) isFull() bool {
+	return (p.Msg == nil || *p.Msg == 0) &&
+		p.GcodeState != nil && p.McPercent != nil && p.PrintError != nil && p.TaskID != nil
 }
 
 // CachedPrint is the authoritative merged current view of the printer.

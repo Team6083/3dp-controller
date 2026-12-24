@@ -40,6 +40,13 @@ type Credentials struct {
 // many get the account rate limited. The last one repeats.
 var loginRetryDelays = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour}
 
+// At most maxEmails codes are requested per emailWindow, whatever the reason for
+// logging in again.
+const (
+	maxEmails   = 5
+	emailWindow = 24 * time.Hour
+)
+
 // tokenFilePollInterval is how often to look for a token saved by a manual
 // login while this process has none.
 var tokenFilePollInterval = 10 * time.Second
@@ -54,6 +61,10 @@ type Account struct {
 	static  bool
 
 	suspect chan string // tokens the broker refused
+
+	// Used only by the goroutine that logs in.
+	unnamedToken string      // issued, but its username isn't known yet
+	codesSent    []time.Time // when codes were requested in the last emailWindow
 
 	mu      sync.Mutex
 	creds   Credentials
@@ -124,10 +135,15 @@ func (a *Account) set(c Credentials) {
 	a.problem = ""
 }
 
-func (a *Account) fail(problem string) {
+// fail records why there are no working credentials. problem is shown by the
+// web API, which anyone on the network can read; detail only goes to the log.
+func (a *Account) fail(problem string, detail error) {
 	a.mu.Lock()
 	a.problem = problem
 	a.mu.Unlock()
+	if detail != nil {
+		problem = fmt.Sprintf("%s: %s", problem, detail)
+	}
 	a.logger.Error(problem)
 }
 
@@ -157,7 +173,7 @@ func (a *Account) Run(ctx context.Context) {
 				continue
 			}
 			if a.static {
-				a.fail("bambu cloud token is expired or invalid")
+				a.fail("bambu cloud token is expired or invalid", nil)
 				continue
 			}
 			a.renew(ctx, token)
@@ -194,16 +210,26 @@ func (a *Account) renew(ctx context.Context, old string) {
 			a.logger.Info("logged in to the bambu cloud")
 			return
 		}
+		if errors.Is(err, errNotSaved) {
+			// Still usable, but the next restart has to log in again.
+			a.logger.Error(err)
+			return
+		}
 		if ctx.Err() != nil {
 			return
 		}
 
 		var deadline time.Time // zero: only a manual login can help
-		if errors.Is(err, otp.ErrManual) || errors.Is(err, errTFA) {
-			a.fail(fmt.Sprintf("bambu cloud login needs you: %s; run the bambu-login command", err))
-		} else {
+		var limit emailLimitError
+		switch {
+		case errors.Is(err, otp.ErrManual), errors.Is(err, errTFA):
+			a.fail("bambu cloud login needs you; run the bambu-login command", err)
+		case errors.As(err, &limit):
+			a.fail("bambu cloud login is paused; run the bambu-login command to log in now", err)
+			deadline = limit.until
+		default:
 			delay := loginRetryDelays[min(attempt, len(loginRetryDelays)-1)]
-			a.fail(fmt.Sprintf("bambu cloud login failed, next attempt in %s: %s", delay, err))
+			a.fail(fmt.Sprintf("bambu cloud login failed, next attempt in %s; see the log", delay), err)
 			deadline = time.Now().Add(delay)
 		}
 
@@ -240,28 +266,86 @@ func (a *Account) awaitTokenFile(ctx context.Context, old string, deadline time.
 var errTFA = errors.New("the account uses an authenticator app, which is not supported; " +
 	"turn it off, or set username and token on the printer")
 
+// errNotSaved means that the login worked but the token file wasn't written.
+var errNotSaved = errors.New("logged in, but could not save the bambu cloud token")
+
+type emailLimitError struct{ until time.Time }
+
+func (e emailLimitError) Error() string {
+	return fmt.Sprintf("%d verification codes were requested within %s, waiting until %s",
+		maxEmails, emailWindow, e.until.Format(time.RFC3339))
+}
+
 // Login logs in once, taking a verification code from codes if Bambu asks for
-// one, then keeps and saves the new credentials.
+// one, then keeps and saves the new credentials. After errNotSaved the
+// credentials are in use all the same.
 func (a *Account) Login(ctx context.Context, codes otp.Provider) (Credentials, error) {
-	token, err := a.requestToken(ctx, codes)
-	if err != nil {
-		return Credentials{}, err
+	// Find out before an email is sent, or every restart would send another.
+	if err := a.checkTokenDir(); err != nil {
+		return Credentials{}, fmt.Errorf("can't write the token file: %w", err)
 	}
 
-	username, ok := jwtUsername(token)
-	if !ok {
-		if username, err = cloudUsername(ctx, a.apiBase, token); err != nil {
+	token := a.unnamedToken
+	if token == "" {
+		var err error
+		if token, err = a.requestToken(ctx, codes); err != nil {
 			return Credentials{}, err
 		}
 	}
 
+	username, ok := jwtUsername(token)
+	if !ok {
+		var err error
+		if username, err = a.lookUpUsername(ctx, token); err != nil {
+			// Keep a good token for the next attempt instead of sending
+			// another email for a new one.
+			a.unnamedToken = token
+			var ce *cloudError
+			if errors.As(err, &ce) && ce.Status == http.StatusUnauthorized {
+				a.unnamedToken = ""
+			}
+			return Credentials{}, err
+		}
+	}
+	a.unnamedToken = ""
+
 	c := Credentials{Username: username, Token: token}
 	a.set(c)
 	if err := a.save(c); err != nil {
-		// Still usable, but the next restart has to log in again.
-		a.logger.Errorf("could not save the bambu cloud token: %s", err)
+		return c, fmt.Errorf("%w: %w", errNotSaved, err)
 	}
 	return c, nil
+}
+
+// usernameRetryDelay is short: a person may be waiting at the terminal.
+var usernameRetryDelay = 2 * time.Second
+
+func (a *Account) lookUpUsername(ctx context.Context, token string) (username string, err error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(usernameRetryDelay):
+			}
+		}
+		if username, err = cloudUsername(ctx, a.apiBase, token); err == nil {
+			return username, nil
+		}
+	}
+	return "", err
+}
+
+// reserveEmail counts a code request, or refuses it when there were too many.
+func (a *Account) reserveEmail(now time.Time) error {
+	for len(a.codesSent) > 0 && now.Sub(a.codesSent[0]) >= emailWindow {
+		a.codesSent = a.codesSent[1:]
+	}
+	if len(a.codesSent) >= maxEmails {
+		return emailLimitError{until: a.codesSent[0].Add(emailWindow)}
+	}
+	a.codesSent = append(a.codesSent, now)
+	return nil
 }
 
 func (a *Account) requestToken(ctx context.Context, codes otp.Provider) (string, error) {
@@ -286,6 +370,9 @@ func (a *Account) requestToken(ctx context.Context, codes otp.Provider) (string,
 		return "", err
 	}
 	since := time.Now()
+	if err := a.reserveEmail(since); err != nil {
+		return "", err
+	}
 	if err := cloudSendCode(ctx, a.apiBase, a.cfg.Email); err != nil {
 		return "", fmt.Errorf("requesting a verification code: %w", err)
 	}
@@ -314,6 +401,15 @@ func (a *Account) load() (Credentials, error) {
 		return Credentials{}, fmt.Errorf("%s is not a valid token file", a.cfg.TokenFile)
 	}
 	return c, nil
+}
+
+func (a *Account) checkTokenDir() error {
+	f, err := os.CreateTemp(filepath.Dir(a.cfg.TokenFile), ".bambu-token-*")
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	return os.Remove(f.Name())
 }
 
 // save replaces the token file atomically, readable only by this user.

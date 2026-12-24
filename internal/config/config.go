@@ -303,7 +303,9 @@ func ParseRawConfig(raw RawConfig) (*Config, error) {
 			p.Host = rp.Host
 			p.AccessCode = rp.AccessCode
 			p.Account = rp.Account
-			p.Region = rp.Region
+			if p.Region, err = parseBambuRegion(rp.Region); err != nil {
+				return nil, fmt.Errorf("printer %q: %w", rp.Key, err)
+			}
 			p.Username = rp.Username
 			p.Token = rp.Token
 

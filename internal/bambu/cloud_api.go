@@ -63,6 +63,13 @@ func (e *cloudError) Error() string {
 	return fmt.Sprintf("bambu cloud: HTTP %d (code %d) %s", e.Status, e.Code, e.Message)
 }
 
+// cloudClient doesn't follow redirects: they could take the password or token
+// to another host.
+var cloudClient = &http.Client{
+	Timeout:       15 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 func cloudRequest(ctx context.Context, method, url, token string, in, out any) error {
 	var reqBody io.Reader
 	if in != nil {
@@ -82,8 +89,7 @@ func cloudRequest(ctx context.Context, method, url, token string, in, out any) e
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := cloudClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -108,17 +114,6 @@ func cloudRequest(ctx context.Context, method, url, token string, in, out any) e
 	return nil
 }
 
-// TaskDetailTimeLayout is the format used by the create_time/update_time
-// fields, e.g. "2026-07-09 16:55:56". No timezone is included in the
-// response, and time.Parse-ing it with this layout treats it as UTC — but
-// it's actually the account's local time (confirmed UTC+8 in one real
-// sample, by comparing create_time against TaskListEntry.StartTime for the
-// same task; see BAMBU_CLOUD_TIMESTAMP_ISSUE.md). Parsing with this layout
-// is a known, systematic offset error equal to whatever the account's real
-// timezone is — only use it as an approximate fallback when TaskListEntry
-// data (real UTC, via RFC3339) isn't available yet.
-const TaskDetailTimeLayout = "2006-01-02 15:04:05"
-
 // TaskDetail decodes the response of
 // GET {apiBase}/v1/iot-service/api/user/task/{taskId}.
 //
@@ -140,7 +135,7 @@ type TaskDetail struct {
 	Name       string            `json:"name"`    // title, e.g. "小齒輪 _plate_1"
 	Content    string            `json:"content"` // JSON-encoded {"info":{"name","printer","plate_idx","report_id"}}
 	Context    TaskDetailContext `json:"context"`
-	CreateTime string            `json:"create_time"` // see TaskDetailTimeLayout
+	CreateTime string            `json:"create_time"` // local time without a zone, so unusable; see BAMBU_CLOUD_TIMESTAMP_ISSUE.md
 	// UpdateTime is when the cloud record was last written (e.g. thumbnail
 	// reprocessing), confirmed ~5.5h after the real print end in one sample —
 	// it does not mean "when the print ended." Intentionally unused for that
@@ -247,8 +242,7 @@ func fetchTaskList(ctx context.Context, apiBase, token string) (*TaskListRespons
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := cloudClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -279,8 +273,7 @@ func fetchTaskDetail(ctx context.Context, apiBase, token, taskId string) (*TaskD
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := cloudClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

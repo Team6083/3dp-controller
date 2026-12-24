@@ -131,10 +131,24 @@ func TestParseBambuAccounts(t *testing.T) {
 		"plain http url": {Key: "main", Email: "a", Verification: RawConfigVerification{Type: "http", Url: "http://otp.example.com", BearerToken: "t"}},
 		"two auths": {Key: "main", Email: "a", Verification: RawConfigVerification{Type: "http", Url: "https://otp.example.com",
 			BearerToken: "t", OAuth2: oauth}},
-		"other key": {Key: "other", Email: "a"},
+		"other key":      {Key: "other", Email: "a"},
+		"unknown region": {Key: "main", Email: "a", Region: "chn"},
+		"type forgotten": {Key: "main", Email: "a", Verification: RawConfigVerification{Url: "https://otp.example.com"}},
 	} {
 		if _, err := parse(bad); err == nil {
 			t.Errorf("%s: expected an error", name)
 		}
+	}
+}
+
+func TestBambuAccountsDetails(t *testing.T) {
+	accounts, err := parseBambuAccounts([]RawConfigBambuAccount{{Key: "a", Email: "a", Region: "CN"}, {Key: "b", Email: "b"}})
+	if err != nil || accounts["a"].Region != "cn" || accounts["b"].Region != "global" {
+		t.Errorf("accounts = %+v, err = %v", accounts, err)
+	}
+	if _, err := parseBambuAccounts([]RawConfigBambuAccount{
+		{Key: "a", Email: "a", TokenFile: "t.json"}, {Key: "b", Email: "b", TokenFile: "./t.json"},
+	}); err == nil {
+		t.Error("expected an error for a shared token_file")
 	}
 }

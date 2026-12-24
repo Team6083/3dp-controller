@@ -1,7 +1,6 @@
 # Bambu Cloud API 時間欄位問題筆記
 
-給 `internal/bambu` 實作參考：兩個雲端端點回傳的時間欄位語意不同，目前程式碼（`bambu_monitor.go` 用
-`detail.CreateTime`/`detail.UpdateTime` 修正 `printStartTime`/`EndTime`）有踩到其中的時區陷阱。
+給 `internal/bambu` 實作參考：兩個雲端端點回傳的時間欄位語意不同。下面的「目前」指發現問題當時的程式碼，現況見文末「處理狀態」。
 
 ## 涉及的端點
 
@@ -69,13 +68,10 @@ print or only finalized on completion」——現在可以確認答案：**它�
 
 ## 處理狀態
 
-1. **時區標註** — 已處理。`TaskDetailTimeLayout` 的註解（`cloud_api.go`）已經改成講清楚這是已確認的系統性
-   offset 錯誤，不是「可能」；`printStartTime` 校正邏輯裡用 `CreateTime` 的那條路徑維持「只在 `TaskListEntry`
-   還沒對到資料時當 fallback」，並在註解裡標明是近似值。
-2. **`printStartTime` 優先順序** — 確認本來就已經實作（`bambu_monitor.go`：`evaluate()` 裡先試
-   `currentTaskListEntry(cached).StartTime`，對不到才 fallback 到 `matchingTaskDetail(cached).CreateTime`），這次
-   沒有再改動，只是把原本寫死的 inline task-id 比對抽成 `currentTaskListEntry()` helper，跟 `matchingTaskDetail`
-   的寫法一致。
+1. **`create_time`** — 不再使用。它沒有時區，解析後會差好幾個小時，曾讓「超過時間就暫停」失效。
+   `TaskDetailTimeLayout` 已移除。
+2. **`job.StartTime` 來源** — 優先用 `TaskListEntry.StartTime`，查不到就用本地觀察到的時間。管制用的時間另外由
+   `Monitor.printed` 累計「實際在列印」的時間，不依賴任何雲端時間欄位。
 3. **`job.EndTime` 來源** — 已處理。`buildJob()`（`bambu_monitor.go`）改成用
    `currentTaskListEntry(cached).EndTime`（RFC3339）解析，不再用 `TaskDetail.UpdateTime`；對不到資料或這個 task
    還在跑（`EndTime` 是空字串）時維持 `nil`。`TaskDetail.UpdateTime` 欄位保留在 struct 裡（`cloud_api.go`），只是

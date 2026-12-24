@@ -45,3 +45,4 @@ node_modules
 /3dp-controller
 /docs
 /config.yaml
+/bambu-token-*.json

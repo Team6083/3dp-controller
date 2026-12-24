@@ -154,31 +154,6 @@ func TestBuildLatestJobTaskDetailEnrichment(t *testing.T) {
 	}
 }
 
-func TestRebaselinePausedDuration(t *testing.T) {
-	// True start was 60 minutes ago (e.g. just corrected from Bambu Cloud),
-	// but firmware currently reports 50% done with 20 minutes remaining ->
-	// estimateElapsedFromProgress says only ~20 minutes of that has actually
-	// been spent printing. The other ~40 minutes must have been paused.
-	m := &Monitor{
-		printStartTime: time.Now().Add(-60 * time.Minute),
-		hasPrintStart:  true,
-	}
-	cached := CachedPrint{McPercent: 50, McRemainingTime: 20}
-
-	m.pausedDuration = rebaselinePausedDuration(m.printStartTime, cached)
-
-	wantPaused := 40 * time.Minute
-	if diff := m.pausedDuration - wantPaused; diff < -time.Second || diff > time.Second {
-		t.Errorf("pausedDuration = %v, want ~%v", m.pausedDuration, wantPaused)
-	}
-
-	wantElapsed := 20 * time.Minute
-	elapsed := printElapsed(m.hasPrintStart, m.printStartTime, m.pausedDuration, m.isPaused, m.pauseStartedAt)
-	if elapsed < wantElapsed-time.Second || elapsed > wantElapsed+time.Second {
-		t.Errorf("printElapsed() = %v, want ~%v", elapsed, wantElapsed)
-	}
-}
-
 func TestMapState(t *testing.T) {
 	cases := map[string]printer.PrinterState{
 		"IDLE":    printer.Ready,

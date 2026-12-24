@@ -58,6 +58,10 @@ func bambuLogin(ctx context.Context, cfg *config.Config, args []string, logger *
 		return fmt.Errorf("no bambu_accounts entry %q in config.yaml", args[0])
 	}
 
+	if _, err := unix.IoctlGetWinsize(int(os.Stdin.Fd()), unix.TIOCGWINSZ); err != nil {
+		return errors.New("bambu-login needs a terminal to type the verification code (docker: use -it)")
+	}
+
 	fmt.Printf("Logging in as %s. Bambu may email you a verification code.\n", a.Email)
 	if _, err := newBambuAccount(a, logger).Login(ctx, otp.Prompt{In: os.Stdin, Out: os.Stdout}); err != nil {
 		return err
@@ -161,7 +165,12 @@ func main() {
 	ctx := context.Background()
 
 	bambuAccounts := make(map[string]*bambu.Account)
-	for key, a := range cfg.BambuAccounts {
+	for _, p := range cfg.Printers {
+		key := p.Account
+		if key == "" || bambuAccounts[key] != nil {
+			continue // an account no printer uses must not log in
+		}
+		a := cfg.BambuAccounts[key]
 		bambuAccounts[key] = newBambuAccount(a, sugar.Named("bambu").With("Account", key))
 		go bambuAccounts[key].Run(ctx)
 	}

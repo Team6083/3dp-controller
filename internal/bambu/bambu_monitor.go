@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strconv"
 	"sync"
 	"time"
@@ -29,29 +30,47 @@ const evaluateInterval = 2 * time.Second
 // requested over MQTT. It is not a fault.
 const printErrorPausedByUser = 0x03008001
 
-// fetchState tracks whether a cloud fetch for a given task id has already
-// been attempted, so maybeFetchTaskDetail/maybeFetchTaskList don't refetch on
-// every evaluate() tick or run overlapping requests for the same task.
+// pushAllInterval limits how often a full report is requested while waiting for
+// one: generating it is expensive for the smaller printers.
+const pushAllInterval = time.Minute
+
+// A cloud lookup that fails or comes back incomplete is retried this often.
+const (
+	fetchRetryDelay  = time.Minute
+	fetchMaxAttempts = 5
+)
+
+// fetchState decides when to run a cloud lookup, so that evaluate() neither
+// repeats a finished one nor runs overlapping ones. All methods must be called
+// with Monitor.mu held.
 type fetchState struct {
-	taskId   string
+	key      string // what is being looked up; a new key starts over
 	fetching bool
+	done     bool
+	attempts int
+	retryAt  time.Time
 }
 
-// shouldFetch reports whether a fetch for taskId should start, and if so
-// marks fetching=true. Must be called with Monitor.mu held.
-func (s *fetchState) shouldFetch(taskId string) bool {
-	if s.taskId == taskId || s.fetching {
+// begin reports whether to look up key now.
+func (s *fetchState) begin(key string, now time.Time) bool {
+	if s.fetching {
+		return false
+	}
+	if s.key != key {
+		*s = fetchState{key: key}
+	}
+	if s.done || s.attempts >= fetchMaxAttempts || now.Before(s.retryAt) {
 		return false
 	}
 	s.fetching = true
+	s.attempts++
+	s.retryAt = now.Add(fetchRetryDelay)
 	return true
 }
 
-// done records the outcome of a fetch attempt for taskId. Must be called
-// with Monitor.mu held.
-func (s *fetchState) done(taskId string) {
+func (s *fetchState) finish(complete bool) {
 	s.fetching = false
-	s.taskId = taskId
+	s.done = complete
 }
 
 // Config holds the Bambu-specific connection parameters.
@@ -85,7 +104,15 @@ type Monitor struct {
 	cached         CachedPrint
 	rawReport      map[string]json.RawMessage // full "print" object, merged key-by-key across deltas
 	connected      bool
-	lastReportTime time.Time
+	lastReportTime time.Time // last status report
+
+	// synced is false until a full report arrives after connecting or after a
+	// gap in the reports. Deltas sent meanwhile are lost, so the cache can't be
+	// trusted, let alone acted on, before that.
+	synced bool
+	// resynced is set by that full report, for the next evaluate().
+	resynced      bool
+	nextPushAllAt time.Time
 
 	registeredJobId    string
 	allowNoRegPrint    bool
@@ -94,9 +121,7 @@ type Monitor struct {
 	taskDetail      *TaskDetail
 	taskDetailFetch fetchState
 
-	// taskListEntry gives a more accurate print start time (startTime, vs.
-	// taskDetail's create_time which is queue/submission time) when
-	// available. See maybeFetchTaskList.
+	// taskListEntry has the real start and end times of the print.
 	taskListEntry      *TaskListEntry
 	taskListFetch      fetchState
 	latestThumbnailUrl string // cover image URL from the current task's plate, if any
@@ -106,34 +131,21 @@ type Monitor struct {
 	lastUpdateTime time.Time
 	job            *printer.Job
 
-	// synthetic job tracking
+	// Tracking of the current print; see trackJob.
+	jobKey         string // cloud job id, or name for a print without one
+	wasInPrint     bool   // survives disconnects
 	printStartTime time.Time
-	hasPrintStart  bool
-	// printStartCorrected is true once printStartTime has been replaced with
-	// the cloud's authoritative task creation time (see evaluate()); false
-	// while it's still the progress-based estimate seeded at observation time.
-	printStartCorrected bool
-	// printStartIsEstimate is true when printStartTime was seeded from
-	// estimateElapsedFromProgress (we first observed this print already in
-	// progress, e.g. a restart) rather than at the print's actual beginning.
-	// Gates whether the printStartTime correction below also needs to
-	// rebaseline pausedDuration (see rebaselinePausedDuration).
-	printStartIsEstimate bool
+	stalePercent   int // mc_percent left over from the previous print, or -1
+	lastPercent    int
 
-	// pausedDuration accumulates wall-clock time spent in printer.Pause during
-	// the current print, so printElapsed() can exclude it (mirrors Klipper's
-	// print_stats.print_duration, which excludes paused time; unlike
-	// total_duration, which doesn't).
-	pausedDuration time.Duration
-	pauseStartedAt time.Time
-	isPaused       bool
+	// printed is how long the current print has actually been printing: like
+	// Klipper's print_duration, without preparation and pauses.
+	printed      time.Duration
+	printingFrom time.Time // last evaluate() that saw it printing, or zero
 
 	// Identity of a print that has no cloud task/subtask id (e.g. started from
-	// the SD card). See updateLocalJobId.
-	localJobId      string
-	localJobName    string
-	localJobPercent int
-	wasInPrint      bool // survives disconnects, unlike hasPrintStart
+	// the SD card).
+	localJobId string
 
 	commands commandTracker
 
@@ -148,6 +160,7 @@ func NewMonitor(name string, bambuCfg Config, monConfig printer.MonitorConfig, l
 		mode:            bambuCfg.Mode,
 		serial:          bambuCfg.Serial,
 		logger:          logger,
+		stalePercent:    -1,
 		config:          monConfig,
 		allowNoRegPrint: true,
 		state:           printer.Disconnected,
@@ -231,7 +244,7 @@ func (m *Monitor) Job() *printer.Job {
 func (m *Monitor) RawReport() any {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.rawReport
+	return maps.Clone(m.rawReport)
 }
 
 func (m *Monitor) RegisteredJobId() string {
@@ -267,13 +280,15 @@ func (m *Monitor) SetAllowNoRegPrint(allow bool) {
 // ---- lifecycle ----
 
 func (m *Monitor) Start(ctx context.Context) {
+	m.mu.Lock()
 	if m.ctx != nil {
+		m.mu.Unlock()
 		return
 	}
-
 	ctx, cancel := context.WithCancel(ctx)
 	m.ctx = ctx
 	m.cancelFunc = cancel
+	m.mu.Unlock()
 
 	m.transport.SetHandlers(m.onReport, m.onConnect, m.onDisconnect)
 	if err := m.transport.Connect(ctx); err != nil {
@@ -295,35 +310,55 @@ func (m *Monitor) Start(ctx context.Context) {
 }
 
 func (m *Monitor) Stop() {
-	if m.ctx != nil {
-		m.cancelFunc()
+	m.mu.Lock()
+	cancel := m.cancelFunc
+	m.ctx = nil
+	m.cancelFunc = nil
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
 		m.transport.Close()
-		m.ctx = nil
-		m.cancelFunc = nil
 	}
 }
 
 // ---- transport callbacks ----
 
 func (m *Monitor) onReport(env *ReportEnvelope, raw []byte) {
+	if env.Print == nil {
+		return // not about printing, e.g. "info" or "system"
+	}
 	now := time.Now()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.connected = true
-	m.lastReportTime = now
-
 	// Replies to commands (ours or another client's) share the topic and the
 	// "print" object with status reports, and can carry fields such as task_id
 	// for a job that hasn't started. Only status reports describe the state.
-	if env.Print != nil && env.Print.Command != nil && *env.Print.Command != "push_status" {
+	if env.Print.Command != nil && *env.Print.Command != "push_status" {
 		if m.commands.handleReply(env.Print, now) {
 			m.logger.Errorf("bambu %s", m.commands.failure)
 		}
 		return
 	}
 
+	// The printer itself may have been offline while we stayed connected to
+	// the cloud broker.
+	if now.Sub(m.lastReportTime) > staleThreshold {
+		m.synced = false
+	}
+	m.lastReportTime = now
+
+	if !m.synced {
+		if !env.Print.isFull() {
+			return
+		}
+		m.cached = CachedPrint{}
+		m.rawReport = nil
+		m.synced = true
+		m.resynced = true
+	}
 	m.cached.merge(env.Print)
 	m.mergeRawReport(raw)
 }
@@ -352,8 +387,13 @@ func (m *Monitor) onConnect() {
 	m.logger.Infoln("bambu mqtt connected; requesting full status")
 	m.mu.Lock()
 	m.connected = true
+	m.synced = false
+	m.nextPushAllAt = time.Now().Add(pushAllInterval)
 	m.mu.Unlock()
-	// Ask for a full report so the cache is seeded before deltas arrive.
+	m.requestFullReport()
+}
+
+func (m *Monitor) requestFullReport() {
 	if err := m.transport.Publish(newPushAll()); err != nil {
 		m.logger.Warnf("pushall failed: %s", err)
 	}
@@ -362,6 +402,7 @@ func (m *Monitor) onConnect() {
 func (m *Monitor) onDisconnect(_ error) {
 	m.mu.Lock()
 	m.connected = false
+	m.synced = false
 	m.mu.Unlock()
 }
 
@@ -374,20 +415,29 @@ func (m *Monitor) onDisconnect(_ error) {
 // holding it.
 func (m *Monitor) evaluate() {
 	m.mu.Lock()
-	m.lastUpdateTime = time.Now()
+	now := time.Now()
+	m.lastUpdateTime = now
 
-	// No fresh report within staleThreshold: treat as disconnected rather than
-	// keep reporting the last-known state forever (covers a half-open TCP
-	// connection paho hasn't noticed yet). hasPrintStart is reset so a
-	// reconnect mid-print re-seeds printStartTime via estimateElapsedFromProgress
-	// below instead of resuming a stale one; pausedDuration/isPaused are left
-	// alone since they'll simply resume being derived once reconnected.
-	if !m.connected || time.Since(m.lastReportTime) > staleThreshold {
+	// Without fresh, complete reports treat the printer as disconnected rather
+	// than report, or act on, a state that may be long gone. What we know about
+	// the current print is kept for when it comes back.
+	if now.Sub(m.lastReportTime) > staleThreshold {
+		m.synced = false
+	}
+	if !m.connected || !m.synced {
 		m.state = printer.Disconnected
 		m.job = nil
 		m.errorDetail = nil
-		m.hasPrintStart = false
+		m.printingFrom = time.Time{}
+
+		needFull := m.connected && !now.Before(m.nextPushAllAt)
+		if needFull {
+			m.nextPushAllAt = now.Add(pushAllInterval)
+		}
 		m.mu.Unlock()
+		if needFull {
+			m.requestFullReport()
+		}
 		return
 	}
 
@@ -397,13 +447,11 @@ func (m *Monitor) evaluate() {
 	// nothing else can mutate m.cached while the lock is held.
 	cached := m.cached
 
+	resynced := m.resynced
+	m.resynced = false
+	m.trackJob(&cached, resynced, now)
+
 	hasFault := cached.PrintError != 0 && cached.PrintError != printErrorPausedByUser
-	if hasFault {
-		code := cached.PrintError
-		m.errorDetail = &printer.ErrorInfo{Code: &code}
-	} else {
-		m.errorDetail = nil
-	}
 
 	// Map gcode_state -> neutral state. rawState reflects whether the printer
 	// is actually mid-job (RUNNING/PAUSE/PREPARE/SLICING) regardless of
@@ -425,96 +473,30 @@ func (m *Monitor) evaluate() {
 	}
 	m.state = state
 
-	now := time.Now()
+	m.errorDetail = nil
+	if hasFault && state == printer.Error {
+		code := cached.PrintError
+		m.errorDetail = &printer.ErrorInfo{Code: &code}
+	}
+
 	if m.commands.settle(rawState, now) {
 		m.logger.Errorf("bambu %s", m.commands.failure)
 	}
 
-	// Track the start of a print so we can measure elapsed time and synthesize
-	// a stable job id. If we're only observing the print now (e.g. this
-	// process just (re)started mid-print), seed printStartTime from an
-	// estimate based on progress/remaining-time rather than "now", so
-	// print_duration doesn't reset to zero on every restart.
-	inPrint := isInPrint(rawState)
-	if inPrint {
-		if !m.hasPrintStart {
-			estimatedElapsed := estimateElapsedFromProgress(cached)
-			m.printStartTime = time.Now().Add(-estimatedElapsed)
-			m.hasPrintStart = true
-			m.printStartCorrected = false
-			m.printStartIsEstimate = estimatedElapsed > 0
-			m.pausedDuration = 0
-			m.isPaused = false
+	if rawState == printer.Printing {
+		if !m.printingFrom.IsZero() {
+			m.printed += now.Sub(m.printingFrom)
 		}
+		m.printingFrom = now
 	} else {
-		m.hasPrintStart = false
-		m.pausedDuration = 0
-		m.isPaused = false
+		m.printingFrom = time.Time{}
 	}
 
-	// Track time spent paused so printElapsed() can exclude it. This follows
-	// rawState: a print that keeps running with a print_error set is still
-	// making progress, and stopping its clock would keep it under
-	// NoPauseDuration forever.
-	if rawState == printer.Pause {
-		if !m.isPaused {
-			m.pauseStartedAt = time.Now()
-			m.isPaused = true
-		}
-	} else if m.isPaused {
-		m.pausedDuration += time.Since(m.pauseStartedAt)
-		m.isPaused = false
-	}
+	m.job, m.latestThumbnailUrl = buildJob(cached, state, isInPrint(rawState), m.taskDetail, m.taskListEntry, m.printStartTime, m.printed, m.localJobId)
 
-	// TODO: check this
-	// Cloud only: once cloud data is available, replace the progress-based
-	// estimate with an authoritative time, which (unlike our in-memory
-	// estimate) survives a restart exactly. Prefer the task-list entry's
-	// startTime (real print start) over task-detail's create_time
-	// (queue/submission time, which can differ if there was a slicing/queue
-	// delay) — fall back to create_time if there's no list match yet, since
-	// the list endpoint's schema is unverified against real traffic.
-	if m.hasPrintStart && !m.printStartCorrected {
-		if entry := currentTaskListEntry(m.taskListEntry, cached); entry != nil {
-			if t, err := time.Parse(time.RFC3339, entry.StartTime); err == nil {
-				m.printStartTime = t
-				m.printStartCorrected = true
-				if m.printStartIsEstimate {
-					m.pausedDuration = rebaselinePausedDuration(m.printStartTime, cached)
-				}
-			}
-		}
-	}
-	if m.hasPrintStart && !m.printStartCorrected {
-		if detail := matchingTaskDetail(m.taskDetail, cached); detail != nil {
-			if t, err := time.Parse(TaskDetailTimeLayout, detail.CreateTime); err == nil {
-				m.printStartTime = t
-				m.printStartCorrected = true
-				if m.printStartIsEstimate {
-					m.pausedDuration = rebaselinePausedDuration(m.printStartTime, cached)
-				}
-			}
-		}
-	}
-
-	m.updateLocalJobId(cached, inPrint)
-
-	// elapsed must be computed after the printStartTime correction above (it
-	// feeds both buildJob's PrintDuration/TotalDuration and the enforcement
-	// policy's NoPauseDuration check below), and buildJob needs it precomputed
-	// since buildJob itself takes no receiver and can't call printElapsed.
-	elapsed := printElapsed(m.hasPrintStart, m.printStartTime, m.pausedDuration, m.isPaused, m.pauseStartedAt)
-	m.job, m.latestThumbnailUrl = buildJob(cached, state, inPrint, m.taskDetail, m.taskListEntry, m.printStartTime, elapsed, m.localJobId)
-
-	// Clear the registration once the job is no longer running or no longer
-	// matches (mirrors the moonraker monitor behaviour). The outer condition
-	// is a cheap short-circuit; the inner one is the actual guard, since a
-	// finished/absent job with an empty registeredJobId (nothing to clear)
-	// should be a no-op rather than redundantly assigning "".
+	// A registration covers one run of one job (mirrors the moonraker monitor).
 	if m.job == nil || m.job.Status != "in_progress" || m.job.JobId != m.registeredJobId {
-		if m.registeredJobId != "" && (m.job == nil || m.job.JobId != m.registeredJobId) {
-			m.registeredJobId = ""
-		}
+		m.registeredJobId = ""
 	}
 
 	// Enforcement policy: pause/cancel a print that isn't authorized
@@ -533,7 +515,7 @@ func (m *Monitor) evaluate() {
 		// enough along (whichever threshold is configured) — jobPausedByMonitor
 		// latches so the actual pause command (issued below, outside the lock)
 		// keeps getting retried on every subsequent tick until it succeeds.
-		if elapsed > m.config.NoPauseDuration ||
+		if m.printed > m.config.NoPauseDuration ||
 			(m.config.ShouldPauseProgress > 0 && progress >= m.config.ShouldPauseProgress) {
 			m.jobPausedByMonitor = true
 		}
@@ -575,7 +557,7 @@ func (m *Monitor) evaluate() {
 	// Cloud-only: kick off a task-detail/task-list fetch if the task id
 	// changed. Cheap no-op for LAN mode and once cached for this task.
 	m.maybeFetchTaskDetail(cached.TaskID)
-	m.maybeFetchTaskList(cached.TaskID)
+	m.maybeFetchTaskList(cached.TaskID, !isInPrint(rawState))
 
 	// Issue the command outside the lock.
 	if command != "" {
@@ -610,114 +592,144 @@ func (m *Monitor) nextCommand(wantCancel, wantPause, wantResume bool, now time.T
 	return "", ""
 }
 
-// updateLocalJobId maintains the id used for prints that carry no cloud
-// task/subtask id: Bambu reports both as "0" for these. The id is fixed when a
-// print starts and kept after it ends, so the hub sees one job from start to
-// finish, while printing the same file again yields a new id (and so needs a
-// new registration).
+// trackJob notices when a different print starts and resets what we track per
+// print. It also corrects cached.McPercent, which the printer leaves at the
+// previous print's value until the new one makes progress.
 //
-// The report has nothing that identifies such a print, so if this process
-// restarts mid-print the job gets a new id. That errs on the side of asking
-// for registration again rather than authorizing the wrong print.
+// A print without cloud ids (Bambu reports both as "0") gets a local one. It is
+// kept after the print ends, so the hub sees one job from start to finish,
+// while printing the same file again yields a new id (and so needs a new
+// registration). The report has nothing that identifies such a print, so if
+// this process restarts mid-print the job gets a new id. That errs on the side
+// of asking for registration again rather than authorizing the wrong print.
 //
-// Must be called with m.mu held.
-func (m *Monitor) updateLocalJobId(cached CachedPrint, inPrint bool) {
-	// gcode_file is cleared when the print ends; subtask_name is not.
-	name := cached.SubtaskName
-	if name == "" {
-		name = cached.GcodeFile
+// resynced means that anything may have happened since the last call. Must be
+// called with m.mu held.
+func (m *Monitor) trackJob(cached *CachedPrint, resynced bool, now time.Time) {
+	inPrint := isInPrint(mapState(cached.GcodeState))
+	running := cached.GcodeState == "RUNNING" || cached.GcodeState == "PAUSE"
+
+	key, hasCloudId := currentJobId(*cached)
+	if !hasCloudId {
+		// gcode_file is cleared when the print ends; subtask_name is not.
+		if key = cached.SubtaskName; key == "" {
+			key = cached.GcodeFile
+		}
+		if key == "" {
+			key = m.jobKey
+		}
+	}
+	isNew := key != m.jobKey || (inPrint && !m.wasInPrint) || (!hasCloudId && m.localJobId == "")
+
+	switch {
+	case inPrint && !running, inPrint && isNew && !resynced:
+		m.stalePercent = cached.McPercent
+	case resynced || !inPrint || cached.McPercent != m.stalePercent:
+		m.stalePercent = -1
+	}
+	if m.stalePercent >= 0 {
+		cached.McPercent = 0
 	}
 
-	isNew := m.localJobId == "" || (name != "" && name != m.localJobName)
-	if inPrint && !m.wasInPrint {
-		isNew = true
-	}
 	// Progress never goes back within a print, so this is a reprint whose start
-	// we missed (e.g. while disconnected). mc_percent still holds the previous
-	// print's value during PREPARE, so it only counts once running.
-	percent := 0
-	if cached.GcodeState == "RUNNING" || cached.GcodeState == "PAUSE" {
-		percent = cached.McPercent
-	}
-	if inPrint && percent < m.localJobPercent {
+	// we missed.
+	if resynced && inPrint && cached.McPercent < m.lastPercent {
 		isNew = true
 	}
 
 	if isNew {
-		var seenAt time.Time // left zero for a print that had ended before we saw it
+		m.jobKey = key
+		m.printed = 0
+		m.printingFrom = time.Time{}
+		m.jobPausedByMonitor = false
+		m.printStartTime = time.Time{} // unknown if it had ended before we saw it
 		if inPrint {
-			seenAt = time.Now()
+			m.printStartTime = now
 		}
-		m.localJobName = name
-		m.localJobId = hashJobId(m.serial, name, seenAt)
+		m.localJobId = ""
+		if !hasCloudId {
+			m.localJobId = hashJobId(m.serial, key, m.printStartTime)
+		}
 	}
-	m.localJobPercent = percent
+	if !inPrint {
+		m.jobPausedByMonitor = false
+	}
+	if resynced && running {
+		// It has been printing while we weren't watching.
+		if estimate := estimateElapsedFromProgress(*cached); estimate > m.printed {
+			m.printed = estimate
+			if isNew {
+				m.printStartTime = now.Add(-estimate)
+			}
+		}
+	}
+	m.lastPercent = cached.McPercent
 	m.wasInPrint = inPrint
 }
 
-// maybeFetchTaskDetail fetches richer task metadata from the Bambu cloud API
-// when taskId has changed since the last attempt. Cloud-only: no-op for LAN
-// mode (account is nil there). Fetches once per task id and caches the
-// result (or the failure, to avoid hammering the API) until the task id
-// changes again.
+// maybeFetchTaskDetail fetches richer task metadata from the Bambu cloud API,
+// once per task. No-op in LAN mode (account is nil there).
 func (m *Monitor) maybeFetchTaskDetail(taskId string) {
 	if m.account == nil || taskId == "" || taskId == "0" {
 		return
 	}
 
 	m.mu.Lock()
-	if !m.taskDetailFetch.shouldFetch(taskId) {
-		m.mu.Unlock()
+	ctx := m.ctx
+	ok := ctx != nil && m.taskDetailFetch.begin(taskId, time.Now())
+	m.mu.Unlock()
+	if !ok {
 		return
 	}
-	m.mu.Unlock()
 
 	go func() {
 		creds, _ := m.account.Current()
-		detail, err := fetchTaskDetail(m.ctx, m.account.apiBase, creds.Token, taskId)
+		detail, err := fetchTaskDetail(ctx, m.account.apiBase, creds.Token, taskId)
 
 		m.mu.Lock()
-		m.taskDetailFetch.done(taskId)
+		defer m.mu.Unlock()
+		m.taskDetailFetch.finish(err == nil)
 		if err != nil {
 			m.logger.Warnf("bambu task detail fetch failed: %s", err)
-		} else {
-			m.taskDetail = detail
+			return
 		}
-		m.mu.Unlock()
+		m.taskDetail = detail
 	}()
 }
 
-// maybeFetchTaskList fetches the account's task list from the Bambu cloud API
-// when taskId has changed since the last attempt, to find the entry matching
-// the current task/device for a more accurate print start time than
-// taskDetail's create_time. Cloud-only; fails soft (logs and leaves
-// taskListEntry nil) since this endpoint's schema is unverified against real
-// traffic — callers must fall back to taskDetail when there's no match.
-func (m *Monitor) maybeFetchTaskList(taskId string) {
+// maybeFetchTaskList looks up the task's start time, and again its end time
+// once the print has ended. The entry may show up late, hence the retries.
+func (m *Monitor) maybeFetchTaskList(taskId string, ended bool) {
 	if m.account == nil || taskId == "" || taskId == "0" {
 		return
 	}
+	key := taskId
+	if ended {
+		key += "/ended"
+	}
 
 	m.mu.Lock()
-	if !m.taskListFetch.shouldFetch(taskId) {
-		m.mu.Unlock()
+	ctx := m.ctx
+	ok := ctx != nil && m.taskListFetch.begin(key, time.Now())
+	m.mu.Unlock()
+	if !ok {
 		return
 	}
-	serial := m.serial
-	m.mu.Unlock()
 
 	go func() {
 		creds, _ := m.account.Current()
-		list, err := fetchTaskList(m.ctx, m.account.apiBase, creds.Token)
+		list, err := fetchTaskList(ctx, m.account.apiBase, creds.Token)
 
 		m.mu.Lock()
-		m.taskListFetch.done(taskId)
+		defer m.mu.Unlock()
+		entry := matchingTaskListEntry(list, m.serial, taskId)
+		m.taskListFetch.finish(entry != nil && (!ended || entry.EndTime != ""))
 		if err != nil {
 			m.logger.Warnf("bambu task list fetch failed: %s", err)
-		} else {
-			m.taskListEntry = matchingTaskListEntry(list, serial, taskId)
 		}
-		m.mu.Unlock()
+		if entry != nil {
+			m.taskListEntry = entry
+		}
 	}()
 }
 
@@ -755,46 +767,10 @@ func mapState(gcodeState string) printer.PrinterState {
 	}
 }
 
-// printElapsed returns wall-clock time since the print started, excluding
-// time spent in printer.Pause (mirrors Klipper's print_stats.print_duration).
-func printElapsed(hasPrintStart bool, printStartTime time.Time, pausedDuration time.Duration, isPaused bool, pauseStartedAt time.Time) time.Duration {
-	if !hasPrintStart {
-		return 0
-	}
-
-	elapsed := time.Since(printStartTime) - pausedDuration
-	if isPaused {
-		elapsed -= time.Since(pauseStartedAt)
-	}
-	if elapsed < 0 {
-		elapsed = 0
-	}
-	return elapsed
-}
-
-// rebaselinePausedDuration reconciles pausedDuration with a newly-corrected
-// printStartTime, returning the new value. Only meaningful when
-// printStartTime was seeded from an estimate (printStartIsEstimate) rather
-// than observed at the print's actual beginning — in that case our own
-// pausedDuration tracking can't reflect whatever pause history happened
-// before we started observing, so it's backfilled to match a fresh
-// estimateElapsedFromProgress at this instant. pausedDuration then resumes
-// accumulating normally via isPaused transitions for any future pauses.
-func rebaselinePausedDuration(printStartTime time.Time, cached CachedPrint) time.Duration {
-	wallClockSinceStart := time.Since(printStartTime)
-	estimatedElapsed := estimateElapsedFromProgress(cached)
-
-	paused := wallClockSinceStart - estimatedElapsed
-	if paused < 0 {
-		paused = 0
-	}
-	return paused
-}
-
 // estimateElapsedFromProgress back-derives an approximate elapsed print time
 // from the firmware-reported remaining time and percent complete, assuming
 // remaining time scales linearly with the remaining progress fraction
-// (elapsed/remaining ≈ percent/(1-percent)). Used only to seed printStartTime
+// (elapsed/remaining ≈ percent/(1-percent)). Used only
 // when a print is first observed already in progress (e.g. this process just
 // restarted) — there is no field in Bambu's report that gives elapsed/start
 // time directly. Returns 0 when the inputs are missing or too close to 100%
@@ -886,6 +862,9 @@ func buildJob(cached CachedPrint, state printer.PrinterState, inPrint bool, task
 	// last written (e.g. thumbnail reprocessing), not when the print ended,
 	// and it's also an unlabeled local time rather than UTC.
 	if entry := currentTaskListEntry(taskListEntry, cached); entry != nil {
+		if t, err := time.Parse(time.RFC3339, entry.StartTime); err == nil {
+			job.StartTime = &t
+		}
 		if t, err := time.Parse(time.RFC3339, entry.EndTime); err == nil {
 			job.EndTime = &t
 		}
@@ -988,7 +967,7 @@ func currentJobId(cached CachedPrint) (id string, ok bool) {
 	return "", false
 }
 
-// hashJobId derives an id for a print without cloud ids. See updateLocalJobId.
+// hashJobId derives an id for a print without cloud ids. See trackJob.
 func hashJobId(serial, name string, seenAt time.Time) string {
 	sum := sha1.Sum([]byte(serial + "|" + name + "|" + strconv.FormatInt(seenAt.UnixNano(), 10)))
 	return jobIdHashPrefix + hex.EncodeToString(sum[:8])

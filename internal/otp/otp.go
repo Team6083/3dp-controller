@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -116,8 +117,14 @@ func NewHTTP(cfg HTTPConfig) *HTTP {
 		client = oauth2.NewClient(ctx, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: cfg.BearerToken}))
 		client.Timeout = base.Timeout
 	}
+	// The oauth2 transport adds the token to every request, so following a
+	// redirect could hand it to another host.
+	base.CheckRedirect = noRedirect
+	client.CheckRedirect = noRedirect
 	return &HTTP{cfg: cfg, client: client}
 }
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // permanentError is a failure that polling again won't fix.
 type permanentError struct{ error }
@@ -170,12 +177,20 @@ func (h *HTTP) fetch(ctx context.Context, since time.Time) (string, error) {
 	resp, err := h.client.Do(req)
 	if err != nil {
 		var tokenErr *oauth2.RetrieveError
-		if errors.As(err, &tokenErr) && tokenErr.Response != nil && tokenErr.Response.StatusCode < 500 {
+		if errors.As(err, &tokenErr) && tokenErr.Response != nil {
 			// Not wrapped: the error text would include the response body.
-			return "", permanentError{fmt.Errorf("code service token request: HTTP %d %s",
-				tokenErr.Response.StatusCode, tokenErr.ErrorCode)}
+			err = fmt.Errorf("code service token request: HTTP %d %s", tokenErr.Response.StatusCode, tokenErr.ErrorCode)
+			if tokenErr.Response.StatusCode < 500 {
+				err = permanentError{err}
+			}
+			return "", err
 		}
-		return "", err
+		// Drop the URL, which may contain a key.
+		var urlErr *url.Error
+		for errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return "", fmt.Errorf("code service: %w", err)
 	}
 	defer resp.Body.Close()
 

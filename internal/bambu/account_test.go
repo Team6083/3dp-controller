@@ -25,6 +25,7 @@ type fakeCloud struct {
 	emailsSent int
 	valid      map[string]bool // tokens the REST API accepts
 	issued     int
+	lookupDown bool // the username lookup returns 503
 }
 
 func (f *fakeCloud) issue() string {
@@ -60,6 +61,10 @@ func (f *fakeCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/v1/user-service/user/sendemail/code":
 		f.emailsSent++
 	case "/v1/design-user-service/my/preference":
+		if f.lookupDown {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if !f.valid[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")] {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -242,5 +247,75 @@ func TestStaticAccountReportsDeadToken(t *testing.T) {
 	eventually(t, "the problem to be reported", func() bool { return a.Problem() != "" })
 	if cloud.emails() != 0 {
 		t.Error("static account tried to log in")
+	}
+}
+
+func TestTokenSurvivesFailedUsernameLookup(t *testing.T) {
+	old := usernameRetryDelay
+	usernameRetryDelay = time.Millisecond
+	t.Cleanup(func() { usernameRetryDelay = old })
+
+	a, cloud := newTestAccount(t, "secret", nil)
+	cloud.lookupDown = true
+	for range 2 {
+		if _, err := a.Login(context.Background(), fakeCodes{code: "123456"}); err == nil {
+			t.Fatal("expected an error")
+		}
+	}
+	cloud.lookupDown = false
+	c, err := a.Login(context.Background(), fakeCodes{code: "123456"})
+	if err != nil || c.Token != "token-1" || cloud.emails() != 1 {
+		t.Errorf("token = %q, emails = %d, err = %v; want the first token and one email", c.Token, cloud.emails(), err)
+	}
+}
+
+func TestEmailLimit(t *testing.T) {
+	a, cloud := newTestAccount(t, "secret", nil)
+	login := func() error {
+		_, err := a.Login(context.Background(), fakeCodes{code: "000000"})
+		return err
+	}
+	for range maxEmails + 3 {
+		_ = login()
+	}
+	var limit emailLimitError
+	if err := login(); !errors.As(err, &limit) || cloud.emails() != maxEmails {
+		t.Errorf("err = %v, emails = %d, want %d", err, cloud.emails(), maxEmails)
+	}
+
+	for i := range a.codesSent {
+		a.codesSent[i] = a.codesSent[i].Add(-emailWindow)
+	}
+	if err := login(); errors.As(err, &limit) {
+		t.Error("still limited after the window")
+	}
+}
+
+func TestUnsavableToken(t *testing.T) {
+	a, cloud := newTestAccount(t, "secret", nil)
+	dir := filepath.Dir(a.cfg.TokenFile)
+
+	a.cfg.TokenFile = filepath.Join(dir, "missing", "token.json")
+	if _, err := a.Login(context.Background(), fakeCodes{code: "123456"}); err == nil || cloud.emails() != 0 {
+		t.Errorf("err = %v, emails = %d; want an error before any email", err, cloud.emails())
+	}
+
+	// The directory is fine but the file can't be replaced.
+	a.cfg.TokenFile = filepath.Join(dir, "occupied")
+	if err := os.MkdirAll(filepath.Join(a.cfg.TokenFile, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := a.Login(context.Background(), fakeCodes{code: "123456"})
+	if _, ok := a.Current(); !errors.Is(err, errNotSaved) || !ok {
+		t.Errorf("err = %v, has credentials = %v; want errNotSaved and usable credentials", err, ok)
+	}
+}
+
+func TestProblemHidesDetails(t *testing.T) {
+	a, _ := newTestAccount(t, "secret", fakeCodes{checkErr: errors.New("dial internal-host")})
+	run(t, a)
+	eventually(t, "the problem to be reported", func() bool { return a.Problem() != "" })
+	if strings.Contains(a.Problem(), "internal-host") {
+		t.Errorf("Problem() = %q exposes details", a.Problem())
 	}
 }
