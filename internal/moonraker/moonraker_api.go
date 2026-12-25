@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"time"
@@ -132,7 +131,7 @@ func GetPrinterObjects(ctx context.Context) (*PrinterObjectsResponse, error) {
 
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
-		log.Fatalln(err)
+		return nil, err
 	}
 
 	if resp.StatusCode != http.StatusOK {

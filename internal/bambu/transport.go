@@ -29,6 +29,10 @@ type transport interface {
 	Close()
 }
 
+// writeTimeout limits how long a publish may take. Without it a connection that
+// stays open but accepts no data blocks the caller indefinitely.
+var writeTimeout = 5 * time.Second
+
 // mqttTransport is the shared paho-based implementation used by both modes.
 type mqttTransport struct {
 	broker    string
@@ -76,6 +80,7 @@ func (t *mqttTransport) Connect(ctx context.Context) error {
 		SetConnectRetry(true).
 		SetConnectTimeout(10 * time.Second).
 		SetKeepAlive(30 * time.Second).
+		SetWriteTimeout(writeTimeout). // drops the connection, and so reconnects
 		SetOnConnectHandler(func(c mqtt.Client) {
 			token := c.Subscribe(t.reportTopic(), 0, func(_ mqtt.Client, msg mqtt.Message) {
 				var env ReportEnvelope
@@ -153,7 +158,10 @@ func (t *mqttTransport) Publish(payload any) error {
 	}
 
 	token := t.client.Publish(t.requestTopic(), 0, false, b)
-	token.Wait()
+	// paho may leave the token open if the connection goes down meanwhile.
+	if !token.WaitTimeout(2 * writeTimeout) {
+		return fmt.Errorf("mqtt publish timed out")
+	}
 	return token.Error()
 }
 

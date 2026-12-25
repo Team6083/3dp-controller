@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,8 +16,11 @@ import (
 )
 
 type fakeTransport struct {
+	mu       sync.Mutex
+	block    chan struct{} // when set, probes hang until it is closed
 	sent     []printCommand
 	pushAlls int
+	probes   int
 	err      error
 }
 
@@ -24,11 +28,21 @@ func (f *fakeTransport) SetHandlers(func(*ReportEnvelope, []byte), func(), func(
 func (f *fakeTransport) Connect(context.Context) error                                  { return nil }
 func (f *fakeTransport) Close()                                                         {}
 func (f *fakeTransport) Publish(p any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if c, ok := p.(commandPayload); ok {
 		f.sent = append(f.sent, c.Print)
 	}
 	if _, ok := p.(pushAllPayload); ok {
 		f.pushAlls++
+	}
+	if _, ok := p.(getVersionPayload); ok {
+		f.probes++
+		if f.block != nil {
+			f.mu.Unlock()
+			<-f.block
+			f.mu.Lock()
+		}
 	}
 	return f.err
 }
@@ -55,6 +69,7 @@ func newTestMonitor() (*Monitor, *fakeTransport) {
 		synced:         true,
 		resynced:       true,
 		lastReportTime: time.Now(),
+		lastStatusTime: time.Now(),
 	}, tr
 }
 
@@ -318,6 +333,213 @@ func TestOtherMessagesDoNotCountAsReports(t *testing.T) {
 	m.onReport(&ReportEnvelope{}, []byte(`{"info":{}}`))
 	if m.lastReportTime != last {
 		t.Error("lastReportTime moved without a status report")
+	}
+}
+
+func versionReply(t *testing.T, m *Monitor) {
+	t.Helper()
+	raw := []byte(`{"info":{"command":"get_version","sequence_id":"0"}}`)
+	var env ReportEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatal(err)
+	}
+	m.onReport(&env, raw)
+	m.evaluate()
+}
+
+// waitSent waits for requests that are sent in the background.
+func waitSent(t *testing.T, m *Monitor) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		m.mu.RLock()
+		sending := m.sending
+		m.mu.RUnlock()
+		if !sending {
+			return
+		}
+	}
+	t.Fatal("background request never finished")
+}
+
+const fullStatus = `{"command":"push_status","msg":0,"gcode_state":%q,"task_id":%q,"mc_percent":%d,"mc_remaining_time":60,"layer_num":3,"print_error":0}`
+
+func TestVersionReplyDoesNotRefreshPrintState(t *testing.T) {
+	m, tr := newTestMonitor()
+	m.config.ShouldCancelProgress = 0.1
+	m.allowNoRegPrint = true
+	report(t, m, runningLong)
+
+	// Only version replies for longer than staleThreshold.
+	m.lastStatusTime = time.Now().Add(-staleThreshold - 2*time.Second)
+	versionReply(t, m)
+	printed := m.printed
+	m.SetAllowNoRegPrint(false)
+	m.evaluate()
+	waitSent(t, m)
+	wantCommands(t, tr, "")
+	if m.State() != printer.Printing || tr.pushAlls != 1 {
+		t.Fatalf("state = %v, pushalls = %d; want printing and a full report requested", m.State(), tr.pushAlls)
+	}
+	if m.printed != printed {
+		t.Error("counted print time without a recent status")
+	}
+
+	// A delta doesn't make up for what may have been missed.
+	report(t, m, `{"command":"push_status","msg":1,"bed_temper":60}`)
+	waitSent(t, m)
+	wantCommands(t, tr, "")
+	if tr.pushAlls != 1 {
+		t.Error("requested full reports back to back")
+	}
+
+	// It turns out to be printing something else, which has only just started.
+	report(t, m, fmt.Sprintf(fullStatus, "RUNNING", "2", 5))
+	wantCommands(t, tr, "")
+	if got := m.Job().JobId; got != "task:2" {
+		t.Errorf("JobId = %q, want task:2", got)
+	}
+	report(t, m, `{"command":"push_status","msg":1,"mc_percent":20}`)
+	wantCommands(t, tr, "stop")
+}
+
+func TestLostPrintStartIsNoticed(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		m, tr := newTestMonitor()
+		m.config.ShouldCancelProgress = 0.1
+		m.allowNoRegPrint = allow
+		report(t, m, `{"command":"push_status","msg":0,"gcode_state":"IDLE","task_id":"0","mc_percent":0,"layer_num":0,"print_error":0}`)
+		m.lastStatusTime = time.Now().Add(-staleThreshold - 2*time.Second)
+		versionReply(t, m)
+
+		// An idle printer isn't asked for full reports over and over.
+		report(t, m, `{"command":"push_status","msg":1,"bed_temper":25}`)
+		waitSent(t, m)
+		if tr.pushAlls != 0 {
+			t.Fatalf("pushalls = %d while idle, want 0", tr.pushAlls)
+		}
+
+		// The report that it started printing was lost; only progress arrives.
+		report(t, m, `{"command":"push_status","msg":1,"mc_percent":20,"layer_num":5}`)
+		waitSent(t, m)
+		report(t, m, `{"command":"push_status","msg":1,"mc_percent":21}`)
+		waitSent(t, m)
+		if tr.pushAlls != 1 {
+			t.Fatalf("pushalls = %d, want 1", tr.pushAlls)
+		}
+
+		// The request itself may be lost too.
+		m.nextPushAllAt = time.Now()
+		m.evaluate()
+		waitSent(t, m)
+		if tr.pushAlls != 2 {
+			t.Fatalf("pushalls = %d, want a retry", tr.pushAlls)
+		}
+
+		report(t, m, fmt.Sprintf(fullStatus, "RUNNING", "2", 21))
+		if m.State() != printer.Printing {
+			t.Errorf("state = %v, want printing", m.State())
+		}
+		want := "stop"
+		if allow {
+			want = ""
+		}
+		wantCommands(t, tr, want)
+
+		m.nextPushAllAt = time.Now()
+		m.evaluate()
+		waitSent(t, m)
+		if tr.pushAlls != 2 {
+			t.Error("still requesting full reports after getting one")
+		}
+	}
+}
+
+func TestRefreshKeepsIgnoringLeftoverProgress(t *testing.T) {
+	m, tr := newTestMonitor()
+	m.config.ShouldCancelProgress = 0.1
+	report(t, m, `{"command":"push_status","gcode_state":"FINISH","task_id":"1","mc_percent":100,"layer_num":3}`)
+	m.lastStatusTime = time.Now().Add(-time.Minute)
+	versionReply(t, m)
+
+	// The new print still reports the previous one's 100%.
+	report(t, m, `{"command":"push_status","msg":1,"gcode_state":"RUNNING","task_id":"2"}`)
+	waitSent(t, m)
+	if tr.pushAlls != 1 {
+		t.Fatalf("pushalls = %d, want 1", tr.pushAlls)
+	}
+	report(t, m, fmt.Sprintf(fullStatus, "RUNNING", "2", 100))
+	wantCommands(t, tr, "")
+}
+
+func TestStuckProbeDoesNotBlockEvaluate(t *testing.T) {
+	m, tr := newTestMonitor()
+	report(t, m, `{"command":"push_status","gcode_state":"FINISH","task_id":"1"}`)
+	tr.block = make(chan struct{})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.lastReportTime = time.Now().Add(-20 * time.Second)
+		m.evaluate()
+		m.nextProbeAt = time.Now()
+		m.evaluate() // must not start a second one
+		m.lastReportTime = time.Now().Add(-staleThreshold - time.Second)
+		m.evaluate()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("evaluate is stuck behind the probe")
+	}
+	if m.State() != printer.Disconnected {
+		t.Errorf("state = %v, want disconnected", m.State())
+	}
+	close(tr.block)
+	waitSent(t, m)
+	if tr.probes != 1 {
+		t.Errorf("probes = %d, want 1", tr.probes)
+	}
+}
+
+func TestQuietPrinterIsProbed(t *testing.T) {
+	quietFor := func(m *Monitor, d time.Duration) {
+		m.lastReportTime = time.Now().Add(-d)
+		m.evaluate()
+		waitSent(t, m)
+	}
+
+	m, tr := newTestMonitor()
+	report(t, m, `{"command":"push_status","gcode_state":"FINISH","task_id":"1"}`)
+	if tr.probes != 0 {
+		t.Fatal("probed a printer that is reporting")
+	}
+
+	// It answers, so it stays connected without a new full report.
+	quietFor(m, 20*time.Second)
+	m.evaluate()
+	if tr.probes != 1 {
+		t.Fatalf("probes = %d, want 1", tr.probes)
+	}
+	versionReply(t, m)
+	if time.Since(m.lastReportTime) > time.Second || m.State() != printer.Ready || tr.pushAlls != 0 {
+		t.Fatalf("state = %v, pushalls = %d; want ready and none", m.State(), tr.pushAlls)
+	}
+
+	// A lost probe is retried.
+	m.nextProbeAt = time.Now()
+	quietFor(m, 25*time.Second)
+	if tr.probes != 2 {
+		t.Fatalf("probes = %d, want 2", tr.probes)
+	}
+
+	// It doesn't answer in time. A late answer doesn't make the old state valid.
+	quietFor(m, staleThreshold+time.Second)
+	if m.State() != printer.Disconnected {
+		t.Fatalf("state = %v, want disconnected", m.State())
+	}
+	versionReply(t, m)
+	if m.State() != printer.Disconnected {
+		t.Errorf("state = %v after a late reply, want disconnected until a full report", m.State())
 	}
 }
 

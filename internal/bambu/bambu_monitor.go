@@ -18,9 +18,18 @@ import (
 // Compile-time assertion that *Monitor satisfies printer.Printer.
 var _ printer.Printer = (*Monitor)(nil)
 
-// staleThreshold is how long without a fresh report before the printer is
-// considered disconnected (covers half-open TCP that paho hasn't noticed).
+// staleThreshold is how long without a status report or probe reply before the
+// printer is considered disconnected (covers half-open TCP that paho hasn't
+// noticed, and a printer that dropped off the cloud broker).
 const staleThreshold = 30 * time.Second
+
+// An idle printer can go without a status report for longer than staleThreshold
+// (a P2S was seen quiet for 60s), so after probeAfter of silence it is asked for
+// a sign of life, every probeInterval until it answers.
+const (
+	probeAfter    = 15 * time.Second
+	probeInterval = 5 * time.Second
+)
 
 // evaluateInterval matches the moonraker monitor's state cadence.
 const evaluateInterval = 2 * time.Second
@@ -104,7 +113,20 @@ type Monitor struct {
 	cached         CachedPrint
 	rawReport      map[string]json.RawMessage // full "print" object, merged key-by-key across deltas
 	connected      bool
-	lastReportTime time.Time // last status report
+	lastReportTime time.Time // last status report or probe reply
+	nextProbeAt    time.Time
+	sending        bool // a background request is in flight; see sendInBackground
+
+	// lastStatusTime is the last status report. A probe reply doesn't count: it
+	// shows that the printer is online, not that the cached state is current.
+	lastStatusTime time.Time
+	// needsRefresh is set when status reports have been missing for too long to
+	// act on the cached state. Only a full report clears it.
+	needsRefresh bool
+	// refreshWanted is set when something about the print changes while
+	// needsRefresh is set: the cache may be wrong about what is going on, e.g.
+	// still say idle because the report that a print started got lost.
+	refreshWanted bool
 
 	// synced is false until a full report arrives after connecting or after a
 	// gap in the reports. Deltas sent meanwhile are lost, so the cache can't be
@@ -325,13 +347,18 @@ func (m *Monitor) Stop() {
 // ---- transport callbacks ----
 
 func (m *Monitor) onReport(env *ReportEnvelope, raw []byte) {
-	if env.Print == nil {
-		return // not about printing, e.g. "info" or "system"
-	}
 	now := time.Now()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if env.Print == nil {
+		// Not about printing, but a probe reply shows that the printer is there.
+		if env.Info != nil && env.Info.Command == "get_version" {
+			m.markAlive(now)
+		}
+		return
+	}
 
 	// Replies to commands (ours or another client's) share the topic and the
 	// "print" object with status reports, and can carry fields such as task_id
@@ -343,24 +370,48 @@ func (m *Monitor) onReport(env *ReportEnvelope, raw []byte) {
 		return
 	}
 
-	// The printer itself may have been offline while we stayed connected to
-	// the cloud broker.
-	if now.Sub(m.lastReportTime) > staleThreshold {
-		m.synced = false
-	}
-	m.lastReportTime = now
+	m.markAlive(now)
+	m.checkStatusAge(now)
+	m.lastStatusTime = now
 
-	if !m.synced {
-		if !env.Print.isFull() {
-			return
-		}
+	full := env.Print.isFull()
+	if !m.synced && !full {
+		return
+	}
+	if full && (!m.synced || m.needsRefresh) {
 		m.cached = CachedPrint{}
 		m.rawReport = nil
 		m.synced = true
 		m.resynced = true
+		m.needsRefresh = false
+		m.refreshWanted = false
 	}
+	before := m.cached
 	m.cached.merge(env.Print)
+	if m.needsRefresh && m.cached.printChanged(before) {
+		m.refreshWanted = true
+	}
 	m.mergeRawReport(raw)
+}
+
+// markAlive records a message that shows the printer is online. After too long
+// a gap the cache is no longer trusted: the printer itself may have been offline
+// while we stayed connected to the cloud broker. Must be called with m.mu held.
+func (m *Monitor) markAlive(now time.Time) {
+	if now.Sub(m.lastReportTime) > staleThreshold {
+		m.synced = false
+	}
+	m.lastReportTime = now
+}
+
+// checkStatusAge notices when the last status report is too old to act on. Must
+// be called with m.mu held.
+func (m *Monitor) checkStatusAge(now time.Time) (recent bool) {
+	recent = now.Sub(m.lastStatusTime) <= staleThreshold
+	if !recent {
+		m.needsRefresh = true
+	}
+	return recent
 }
 
 // mergeRawReport merges the "print" object's top-level keys from a raw MQTT
@@ -441,6 +492,15 @@ func (m *Monitor) evaluate() {
 		return
 	}
 
+	statusRecent := m.checkStatusAge(now)
+
+	// At most one background request at a time.
+	var request any
+	if !m.sending && now.Sub(m.lastReportTime) >= probeAfter && !now.Before(m.nextProbeAt) {
+		m.nextProbeAt = now.Add(probeInterval)
+		request = newGetVersion()
+	}
+
 	// Snapshot m.cached once: everything below reads from this local copy
 	// rather than m.cached directly, so the rest of evaluate() (and the
 	// static functions it calls) sees one consistent view even though
@@ -483,7 +543,7 @@ func (m *Monitor) evaluate() {
 		m.logger.Errorf("bambu %s", m.commands.failure)
 	}
 
-	if rawState == printer.Printing {
+	if rawState == printer.Printing && statusRecent {
 		if !m.printingFrom.IsZero() {
 			m.printed += now.Sub(m.printingFrom)
 		}
@@ -508,7 +568,17 @@ func (m *Monitor) evaluate() {
 
 	var wantCancel, wantPause, wantResume bool
 
-	if rawState == printer.Printing && !printerShouldPrint {
+	// Commands act on whatever the printer is doing now, so make sure that is
+	// what we think it is before sending any. PrePrint is included so that the
+	// report is there by the time printing starts.
+	canAct := !m.needsRefresh
+	mayAct := (isInPrint(rawState) && !printerShouldPrint) || (m.jobPausedByMonitor && printerShouldPrint)
+	if !canAct && (mayAct || m.refreshWanted) && !m.sending && !now.Before(m.nextPushAllAt) {
+		m.nextPushAllAt = now.Add(pushAllInterval)
+		request = newPushAll()
+	}
+
+	if canAct && rawState == printer.Printing && !printerShouldPrint {
 		m.logger.Infoln("Printer should not print now!!")
 
 		// Pause once the unauthorized print has run long enough or gotten far
@@ -531,7 +601,7 @@ func (m *Monitor) evaluate() {
 	// Pause only while still Printing (not once already paused). Bambu has no
 	// M117-equivalent, so the pause/will-pause display messages are
 	// intentionally not shown.
-	if rawState == printer.Printing && !printerShouldPrint && m.jobPausedByMonitor {
+	if canAct && rawState == printer.Printing && !printerShouldPrint && m.jobPausedByMonitor {
 		wantPause = true
 	}
 
@@ -539,7 +609,7 @@ func (m *Monitor) evaluate() {
 	// until the printer has actually left Pause, so a failed resume is retried
 	// and a pause that is still in flight gets undone when it lands. A print
 	// that also has a real fault is not resumed until the fault is cleared.
-	if m.jobPausedByMonitor && printerShouldPrint {
+	if canAct && m.jobPausedByMonitor && printerShouldPrint {
 		if rawState == printer.Pause {
 			wantResume = !hasFault
 		} else if !m.commands.isPending(cmdPause) {
@@ -551,6 +621,10 @@ func (m *Monitor) evaluate() {
 	}
 
 	command, seq := m.nextCommand(wantCancel, wantPause, wantResume, now)
+
+	if request != nil {
+		m.sendInBackground(request)
+	}
 
 	m.mu.Unlock()
 
@@ -569,6 +643,22 @@ func (m *Monitor) evaluate() {
 			m.mu.Unlock()
 		}
 	}
+}
+
+// sendInBackground publishes a request without holding up evaluate(), which has
+// to keep running to notice that the connection is stuck. Must be called with
+// m.mu held and m.sending false.
+func (m *Monitor) sendInBackground(request any) {
+	m.sending = true
+	go func() {
+		err := m.transport.Publish(request)
+		m.mu.Lock()
+		m.sending = false
+		m.mu.Unlock()
+		if err != nil {
+			m.logger.Warnf("bambu status request failed: %s", err)
+		}
+	}()
 }
 
 // nextCommand picks the command to send on this tick, if any. Cancelling wins
@@ -624,7 +714,7 @@ func (m *Monitor) trackJob(cached *CachedPrint, resynced bool, now time.Time) {
 	switch {
 	case inPrint && !running, inPrint && isNew && !resynced:
 		m.stalePercent = cached.McPercent
-	case resynced || !inPrint || cached.McPercent != m.stalePercent:
+	case resynced && isNew, !inPrint, cached.McPercent != m.stalePercent:
 		m.stalePercent = -1
 	}
 	if m.stalePercent >= 0 {
