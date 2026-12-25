@@ -17,6 +17,7 @@ import (
 type fakeTransport struct {
 	sent     []printCommand
 	pushAlls int
+	probes   int
 	err      error
 }
 
@@ -29,6 +30,9 @@ func (f *fakeTransport) Publish(p any) error {
 	}
 	if _, ok := p.(pushAllPayload); ok {
 		f.pushAlls++
+	}
+	if _, ok := p.(getVersionPayload); ok {
+		f.probes++
 	}
 	return f.err
 }
@@ -318,6 +322,57 @@ func TestOtherMessagesDoNotCountAsReports(t *testing.T) {
 	m.onReport(&ReportEnvelope{}, []byte(`{"info":{}}`))
 	if m.lastReportTime != last {
 		t.Error("lastReportTime moved without a status report")
+	}
+}
+
+func TestQuietPrinterIsProbed(t *testing.T) {
+	versionReply := func(m *Monitor) {
+		t.Helper()
+		raw := []byte(`{"info":{"command":"get_version","sequence_id":"0"}}`)
+		var env ReportEnvelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatal(err)
+		}
+		m.onReport(&env, raw)
+		m.evaluate()
+	}
+	quietFor := func(m *Monitor, d time.Duration) {
+		m.lastReportTime = time.Now().Add(-d)
+		m.evaluate()
+	}
+
+	m, tr := newTestMonitor()
+	report(t, m, `{"command":"push_status","gcode_state":"FINISH","task_id":"1"}`)
+	if tr.probes != 0 {
+		t.Fatal("probed a printer that is reporting")
+	}
+
+	// It answers, so it stays connected without a new full report.
+	quietFor(m, 20*time.Second)
+	m.evaluate()
+	if tr.probes != 1 {
+		t.Fatalf("probes = %d, want 1", tr.probes)
+	}
+	versionReply(m)
+	if time.Since(m.lastReportTime) > time.Second || m.State() != printer.Ready || tr.pushAlls != 0 {
+		t.Fatalf("state = %v, pushalls = %d; want ready and none", m.State(), tr.pushAlls)
+	}
+
+	// A lost probe is retried.
+	m.nextProbeAt = time.Now()
+	quietFor(m, 25*time.Second)
+	if tr.probes != 2 {
+		t.Fatalf("probes = %d, want 2", tr.probes)
+	}
+
+	// It doesn't answer in time. A late answer doesn't make the old state valid.
+	quietFor(m, staleThreshold+time.Second)
+	if m.State() != printer.Disconnected {
+		t.Fatalf("state = %v, want disconnected", m.State())
+	}
+	versionReply(m)
+	if m.State() != printer.Disconnected {
+		t.Errorf("state = %v after a late reply, want disconnected until a full report", m.State())
 	}
 }
 

@@ -11,6 +11,12 @@ package bambu
 // ReportEnvelope is the top-level report message on device/<serial>/report.
 type ReportEnvelope struct {
 	Print *PrintReport `json:"print,omitempty"`
+	Info  *InfoReport  `json:"info,omitempty"`
+}
+
+// InfoReport is the "info" object of a message, e.g. the reply to get_version.
+type InfoReport struct {
+	Command string `json:"command"`
 }
 
 // PrintReport is the "print" object of a report. Pointer fields distinguish
@@ -140,6 +146,22 @@ type pushAllPayload struct {
 // newCommand builds a pause/resume/stop command payload.
 func newCommand(seq, command string) commandPayload {
 	return commandPayload{Print: printCommand{SequenceID: seq, Command: command}}
+}
+
+// getVersionPayload asks for the firmware versions.
+type getVersionPayload struct {
+	Info infoRequest `json:"info"`
+}
+
+type infoRequest struct {
+	SequenceID string `json:"sequence_id"`
+	Command    string `json:"command"`
+}
+
+// newGetVersion builds the request used to check that a quiet printer is still
+// there: it is much cheaper for the printer than a pushall.
+func newGetVersion() getVersionPayload {
+	return getVersionPayload{Info: infoRequest{SequenceID: "0", Command: "get_version"}}
 }
 
 // newPushAll builds the pushall request that asks for a full status report.

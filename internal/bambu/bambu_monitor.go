@@ -18,9 +18,18 @@ import (
 // Compile-time assertion that *Monitor satisfies printer.Printer.
 var _ printer.Printer = (*Monitor)(nil)
 
-// staleThreshold is how long without a fresh report before the printer is
-// considered disconnected (covers half-open TCP that paho hasn't noticed).
+// staleThreshold is how long without a status report or probe reply before the
+// printer is considered disconnected (covers half-open TCP that paho hasn't
+// noticed, and a printer that dropped off the cloud broker).
 const staleThreshold = 30 * time.Second
+
+// An idle printer can go without a status report for longer than staleThreshold
+// (a P2S was seen quiet for 60s), so after probeAfter of silence it is asked for
+// a sign of life, every probeInterval until it answers.
+const (
+	probeAfter    = 15 * time.Second
+	probeInterval = 5 * time.Second
+)
 
 // evaluateInterval matches the moonraker monitor's state cadence.
 const evaluateInterval = 2 * time.Second
@@ -104,7 +113,8 @@ type Monitor struct {
 	cached         CachedPrint
 	rawReport      map[string]json.RawMessage // full "print" object, merged key-by-key across deltas
 	connected      bool
-	lastReportTime time.Time // last status report
+	lastReportTime time.Time // last status report or probe reply
+	nextProbeAt    time.Time
 
 	// synced is false until a full report arrives after connecting or after a
 	// gap in the reports. Deltas sent meanwhile are lost, so the cache can't be
@@ -325,13 +335,18 @@ func (m *Monitor) Stop() {
 // ---- transport callbacks ----
 
 func (m *Monitor) onReport(env *ReportEnvelope, raw []byte) {
-	if env.Print == nil {
-		return // not about printing, e.g. "info" or "system"
-	}
 	now := time.Now()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if env.Print == nil {
+		// Not about printing, but a probe reply shows that the printer is there.
+		if env.Info != nil && env.Info.Command == "get_version" {
+			m.markAlive(now)
+		}
+		return
+	}
 
 	// Replies to commands (ours or another client's) share the topic and the
 	// "print" object with status reports, and can carry fields such as task_id
@@ -343,12 +358,7 @@ func (m *Monitor) onReport(env *ReportEnvelope, raw []byte) {
 		return
 	}
 
-	// The printer itself may have been offline while we stayed connected to
-	// the cloud broker.
-	if now.Sub(m.lastReportTime) > staleThreshold {
-		m.synced = false
-	}
-	m.lastReportTime = now
+	m.markAlive(now)
 
 	if !m.synced {
 		if !env.Print.isFull() {
@@ -361,6 +371,16 @@ func (m *Monitor) onReport(env *ReportEnvelope, raw []byte) {
 	}
 	m.cached.merge(env.Print)
 	m.mergeRawReport(raw)
+}
+
+// markAlive records a message that shows the printer is online. After too long
+// a gap the cache is no longer trusted: the printer itself may have been offline
+// while we stayed connected to the cloud broker. Must be called with m.mu held.
+func (m *Monitor) markAlive(now time.Time) {
+	if now.Sub(m.lastReportTime) > staleThreshold {
+		m.synced = false
+	}
+	m.lastReportTime = now
 }
 
 // mergeRawReport merges the "print" object's top-level keys from a raw MQTT
@@ -439,6 +459,11 @@ func (m *Monitor) evaluate() {
 			m.requestFullReport()
 		}
 		return
+	}
+
+	needProbe := now.Sub(m.lastReportTime) >= probeAfter && !now.Before(m.nextProbeAt)
+	if needProbe {
+		m.nextProbeAt = now.Add(probeInterval)
 	}
 
 	// Snapshot m.cached once: everything below reads from this local copy
@@ -553,6 +578,12 @@ func (m *Monitor) evaluate() {
 	command, seq := m.nextCommand(wantCancel, wantPause, wantResume, now)
 
 	m.mu.Unlock()
+
+	if needProbe {
+		if err := m.transport.Publish(newGetVersion()); err != nil {
+			m.logger.Warnf("probe failed: %s", err)
+		}
+	}
 
 	// Cloud-only: kick off a task-detail/task-list fetch if the task id
 	// changed. Cheap no-op for LAN mode and once cached for this task.
