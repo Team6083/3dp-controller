@@ -123,6 +123,10 @@ type Monitor struct {
 	// needsRefresh is set when status reports have been missing for too long to
 	// act on the cached state. Only a full report clears it.
 	needsRefresh bool
+	// refreshWanted is set when something about the print changes while
+	// needsRefresh is set: the cache may be wrong about what is going on, e.g.
+	// still say idle because the report that a print started got lost.
+	refreshWanted bool
 
 	// synced is false until a full report arrives after connecting or after a
 	// gap in the reports. Deltas sent meanwhile are lost, so the cache can't be
@@ -380,8 +384,13 @@ func (m *Monitor) onReport(env *ReportEnvelope, raw []byte) {
 		m.synced = true
 		m.resynced = true
 		m.needsRefresh = false
+		m.refreshWanted = false
 	}
+	before := m.cached
 	m.cached.merge(env.Print)
+	if m.needsRefresh && m.cached.printChanged(before) {
+		m.refreshWanted = true
+	}
 	m.mergeRawReport(raw)
 }
 
@@ -564,7 +573,7 @@ func (m *Monitor) evaluate() {
 	// report is there by the time printing starts.
 	canAct := !m.needsRefresh
 	mayAct := (isInPrint(rawState) && !printerShouldPrint) || (m.jobPausedByMonitor && printerShouldPrint)
-	if !canAct && mayAct && !m.sending && !now.Before(m.nextPushAllAt) {
+	if !canAct && (mayAct || m.refreshWanted) && !m.sending && !now.Before(m.nextPushAllAt) {
 		m.nextPushAllAt = now.Add(pushAllInterval)
 		request = newPushAll()
 	}

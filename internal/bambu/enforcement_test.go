@@ -402,6 +402,58 @@ func TestVersionReplyDoesNotRefreshPrintState(t *testing.T) {
 	wantCommands(t, tr, "stop")
 }
 
+func TestLostPrintStartIsNoticed(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		m, tr := newTestMonitor()
+		m.config.ShouldCancelProgress = 0.1
+		m.allowNoRegPrint = allow
+		report(t, m, `{"command":"push_status","msg":0,"gcode_state":"IDLE","task_id":"0","mc_percent":0,"layer_num":0,"print_error":0}`)
+		m.lastStatusTime = time.Now().Add(-staleThreshold - 2*time.Second)
+		versionReply(t, m)
+
+		// An idle printer isn't asked for full reports over and over.
+		report(t, m, `{"command":"push_status","msg":1,"bed_temper":25}`)
+		waitSent(t, m)
+		if tr.pushAlls != 0 {
+			t.Fatalf("pushalls = %d while idle, want 0", tr.pushAlls)
+		}
+
+		// The report that it started printing was lost; only progress arrives.
+		report(t, m, `{"command":"push_status","msg":1,"mc_percent":20,"layer_num":5}`)
+		waitSent(t, m)
+		report(t, m, `{"command":"push_status","msg":1,"mc_percent":21}`)
+		waitSent(t, m)
+		if tr.pushAlls != 1 {
+			t.Fatalf("pushalls = %d, want 1", tr.pushAlls)
+		}
+
+		// The request itself may be lost too.
+		m.nextPushAllAt = time.Now()
+		m.evaluate()
+		waitSent(t, m)
+		if tr.pushAlls != 2 {
+			t.Fatalf("pushalls = %d, want a retry", tr.pushAlls)
+		}
+
+		report(t, m, fmt.Sprintf(fullStatus, "RUNNING", "2", 21))
+		if m.State() != printer.Printing {
+			t.Errorf("state = %v, want printing", m.State())
+		}
+		want := "stop"
+		if allow {
+			want = ""
+		}
+		wantCommands(t, tr, want)
+
+		m.nextPushAllAt = time.Now()
+		m.evaluate()
+		waitSent(t, m)
+		if tr.pushAlls != 2 {
+			t.Error("still requesting full reports after getting one")
+		}
+	}
+}
+
 func TestRefreshKeepsIgnoringLeftoverProgress(t *testing.T) {
 	m, tr := newTestMonitor()
 	m.config.ShouldCancelProgress = 0.1

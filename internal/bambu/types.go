@@ -44,6 +44,22 @@ type PrintReport struct {
 	PrintError      *int     `json:"print_error,omitempty"` // 0 = none; nonzero = HMS/print error code
 }
 
+// printChanged reports whether c differs from before in what is being printed or
+// how far along it is, as opposed to e.g. temperatures, which also change while
+// idle.
+func (c *CachedPrint) printChanged(before CachedPrint) bool {
+	return c.GcodeState != before.GcodeState ||
+		c.McPercent != before.McPercent ||
+		c.McRemainingTime != before.McRemainingTime ||
+		c.LayerNum != before.LayerNum ||
+		c.TotalLayerNum != before.TotalLayerNum ||
+		c.TaskID != before.TaskID ||
+		c.SubtaskID != before.SubtaskID ||
+		c.SubtaskName != before.SubtaskName ||
+		c.GcodeFile != before.GcodeFile ||
+		c.PrintError != before.PrintError
+}
+
 // isFull reports whether p has the whole state rather than only what changed.
 func (p *PrintReport) isFull() bool {
 	return (p.Msg == nil || *p.Msg == 0) &&
